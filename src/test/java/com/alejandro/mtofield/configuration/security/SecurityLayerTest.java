@@ -166,13 +166,14 @@ class SecurityLayerTest {
      * El JWT viaja en la cabecera {@code authorization} de cada llamada y el servidor admite las
      * cabeceras que diga spring.grpc.server.inbound.metadata.max-size, que se lee aqui de
      * application.yaml para que el aviso no se separe de la configuracion. Se mide el peor caso del
-     * dominio con la forma exacta de Keycloak: una persona con todos los roles de cliente de las ocho
+     * dominio con la forma exacta de Keycloak: una persona con todos los roles de cliente de las nueve
      * API, todos los perfiles del realm (tambien los de puesto de mto-platform y los de
      * mto-resources), los claims estandar y sus grupos. Tiene que quedar por debajo de la mitad del
      * limite, para que el realm pueda crecer sin tocar la configuracion. Con 8 KiB medio 3945 bytes
      * hasta mto-resources; con su API y los nueve perfiles nuevos mide 4525 y la pasaba, y por eso
      * el limite subio a 16 KiB. Con field-watch y mto-field-viewer mide 4569, y con resources-telematics-write
-     * (el rol de la pasarela de los GPS), 4608.
+     * (el rol de la pasarela de los GPS), 4608; con mto-production-api, sus tres perfiles y el puesto de jefe de
+     * construccion, 4963.
      */
     @Test
     void aTokenWithEveryRoleAndProfileOfTheDomainStaysUnderHalfTheMetadataLimit() throws Exception {
@@ -186,10 +187,13 @@ class SecurityLayerTest {
         clientRoles.put("mto-field-api", List.of("field-supervise", "field-team", "field-watch", "ops-metrics", "ops-write"));
         clientRoles.put("mto-resources-api", List.of("ops-metrics", "ops-write", "resources-delete", "resources-fleet-write",
                 "resources-location-write", "resources-read", "resources-telematics-write", "resources-write"));
+        clientRoles.put("mto-production-api", List.of("ops-metrics", "ops-write", "production-delete", "production-read", "production-supervise",
+                "production-write"));
         clientRoles.put("account", List.of("manage-account", "manage-account-links", "view-profile"));
         List<String> realmRoles = List.of("mto-admin", "mto-auditor", "mto-editor", "mto-field-supervisor", "mto-field-technician", "mto-field-viewer",
                 "mto-maintenance-manager", "mto-maintenance-technician", "mto-maintenance-viewer", "mto-notification-admin",
-                "mto-notification-auditor", "mto-notification-viewer", "mto-position-chief-maintenance", "mto-position-chief-supervisor",
+                "mto-notification-auditor", "mto-notification-viewer", "mto-position-chief-construction", "mto-position-chief-maintenance",
+                "mto-position-chief-supervisor", "mto-production-foreman", "mto-production-manager", "mto-production-viewer",
                 "mto-position-project-manager", "mto-position-supervisor", "mto-position-team-leader", "mto-position-worker",
                 "mto-resources-admin", "mto-resources-manager", "mto-resources-viewer", "mto-users-admin", "mto-users-manager", "mto-users-viewer", "mto-viewer",
                 "mto-warehouse-admin", "mto-warehouse-operator", "mto-warehouse-viewer", "default-roles-mto", "offline_access", "uma_authorization");
@@ -202,7 +206,7 @@ class SecurityLayerTest {
                 .jwtID(java.util.UUID.randomUUID().toString())
                 .issuer("http://auth.mto.local:8082/realms/mto")
                 .audience(List.of("mto-configuration-api", "mto-stock-api", "mto-maintenance-api", "mto-users-api", "mto-notification-api",
-                        "mto-gateway-api", "mto-field-api", "mto-resources-api", "account"))
+                        "mto-gateway-api", "mto-field-api", "mto-resources-api", "mto-production-api", "account"))
                 .subject(java.util.UUID.randomUUID().toString())
                 .claim("typ", "Bearer")
                 .claim("azp", "mto-frontend")

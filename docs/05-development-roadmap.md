@@ -119,7 +119,7 @@ Every RPC but `SyncBufferedEvents`, on one replica:
   under half of `spring.grpc.server.inbound.metadata.max-size` (3945 of 8192 bytes). Since
   `mto-resources` and the position profiles of `mto-platform` it measured 4525, over half of 8 KiB,
   so the limit was raised to 16 KiB and the test, which now reads it from `application.yaml`, guards
-  half again (4608 today; `04-grpc-api.md`).
+  half again (4963 today, with `mto-production-api`; `04-grpc-api.md`).
 - `NetworkResilienceIT` with Toxiproxy (`ToxiproxyGateway`: the container with Docker,
   `TOXIPROXY_URL` to a local server without it, skipped with neither): the cut mid-evacuation,
   latency with jitter and 16 KB/s, a peer that goes mute without closing, the client ping within
