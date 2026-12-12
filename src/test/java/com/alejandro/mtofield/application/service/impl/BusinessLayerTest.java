@@ -149,7 +149,8 @@ class BusinessLayerTest {
         private final FieldCodeGenerator codes = mock(FieldCodeGenerator.class);
         private final ApplicationEventPublisher events = mock(ApplicationEventPublisher.class);
         private final RecordingEventPublisher domainEvents = new RecordingEventPublisher();
-        private final PossessionServiceImpl service = new PossessionServiceImpl(possessions, shifts, maintenance, codes, events, domainEvents, CLOCK);
+        private final PossessionServiceImpl service = new PossessionServiceImpl(possessions, shifts, maintenance, codes, events, domainEvents, CLOCK,
+                org.springframework.transaction.support.TransactionOperations.withoutTransaction());
 
         private final UUID shiftA = UUID.randomUUID();
         private final UUID shiftB = UUID.randomUUID();

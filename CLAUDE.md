@@ -344,7 +344,10 @@ of them reopens a window of loss or duplication:
   `preferred_username` is in it, or, for a shift without one, the shift's `team_code` is among the
   token's groups (`app.field.team-binding.claim`, `groups`, the Keycloak group-membership mapper
   without the path). A `Join` that does not find the person rereads the shift once
-  (`PossessionService.refreshCrew`: a substitute). The membership is captured at open with the
+  (`PossessionService.refreshCrew`: a substitute). **`mto-maintenance` is never called with a
+  database transaction open**: `PossessionServiceImpl.open` and `refreshCrew` read the shifts first and
+  write afterwards through `TransactionOperations` (a connection held while `mto-maintenance` is slow is
+  one the streams do not have); a new call to it goes before or after the transaction, never inside. The membership is captured at open with the
   principal (`TeamBinding.capture`).
 - **A device is of the user of its first `Join`.** The `device_id` is the client's word, and the
   stream (one per device), the upload sequence and the watermark hang from it alone. With

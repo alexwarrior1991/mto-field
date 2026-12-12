@@ -30,6 +30,11 @@ the `preferred_username` of the token has to be in it (a substitute joins withou
 without one (a local team, an older `mto-maintenance`), the team code has to be among the groups of the
 token, as before (`app.field.team-binding`); a supervisor joins any (`04-grpc-api.md`, *Security*). A
 `Join` that does not find the person rereads the shift once and keeps its crew of now.
+`mto-maintenance` is always asked **outside** the database transaction, at opening and at that
+reread: the shifts are read first, and only then the transaction opens (at a reread, a second one that
+looks the open shift up again, so a possession closed meanwhile is not written). What was read is a
+snapshot either way, and the partial unique index still decides, inside the transaction, that a shift
+is not in two open possessions.
 `open` copies the possession's state only for the partial unique index. `clear_of_track_at`, `_by`
 and `_device` record the team's clear-of-track, with `earthing_removed`; it is written once
 (`update ... where clear_of_track_at is null`), and `all_clear` is every shift having it.

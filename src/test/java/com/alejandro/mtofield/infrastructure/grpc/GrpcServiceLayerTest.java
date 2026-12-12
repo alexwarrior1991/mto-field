@@ -1346,6 +1346,9 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
         private FieldEventSyncRetryService retryService;
 
         @Autowired
+        private com.alejandro.mtofield.application.service.PossessionService possessionService;
+
+        @Autowired
         private FieldEventService events;
 
         private final UUID orderId = UUID.randomUUID();
@@ -1530,6 +1533,36 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
             StatusRuntimeException down = errorOf(() -> open(unreachable));
             assertThat(down.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
             assertThat(GrpcErrors.reasonOf(down)).isEqualTo(MaintenanceUnavailableException.REASON);
+        }
+
+        /**
+         * Ninguna llamada a mto-maintenance sale con una transaccion abierta: una conexion del pool cogida
+         * mientras mantenimiento tarda es una conexion que no tienen los streams. Ni al abrir una posesion ni
+         * al releer la dotacion de un turno; y lo que se escribe despues queda igual.
+         */
+        @Test
+        void maintenanceIsAskedWithoutADatabaseTransactionOpenWhenOpeningAndWhenRereadingACrew() {
+            UUID shift = UUID.randomUUID();
+            List<Boolean> inTransaction = new java.util.concurrent.CopyOnWriteArrayList<>();
+            List<String> crew = new java.util.concurrent.CopyOnWriteArrayList<>(List.of("equipo.jefe"));
+            when(maintenance.findShift(shift)).thenAnswer(invocation -> {
+                inTransaction.add(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                return Optional.of(new ShiftSnapshot(shift, "SH-TX", LocalDate.now(ZoneOffset.UTC), "IN_PROGRESS", "EQ-TX", "Equipo",
+                        Instant.now().minusSeconds(3600), Instant.now().plusSeconds(8 * 3600), List.of(1L), 6L, List.copyOf(crew), List.of()));
+            });
+
+            Possession possession = open(shift);
+            assertThat(inTransaction).as("al abrir").containsExactly(false);
+            assertThat(possessionService.membershipOfOpenPossession(shift).orElseThrow().crewUsernames()).containsExactly("equipo.jefe");
+
+            crew.add("suplente");
+            assertThat(possessionService.refreshCrew(shift).orElseThrow().crewUsernames()).containsExactly("equipo.jefe", "suplente");
+            assertThat(inTransaction).as("al releer la dotacion").containsExactly(false, false);
+            assertThat(possessionService.membershipOfOpenPossession(shift).orElseThrow().crewUsernames()).as("la dotacion releida quedo escrita")
+                    .containsExactly("equipo.jefe", "suplente");
+
+            supervisor().closePossession(close(possession, true, "limpieza"));
+            assertThat(possessionService.refreshCrew(shift)).as("cerrada la posesion no hay turno al que unirse").isEmpty();
         }
 
         /**
