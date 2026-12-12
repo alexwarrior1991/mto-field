@@ -1243,9 +1243,65 @@ class BusinessLayerTest {
 
             assertThat(synchronizer.process(new SyncJob(eventId, started(11).context(), true))).isEqualTo(FieldEventSynchronizer.Outcome.FAILED);
 
-            verify(events, org.mockito.Mockito.times(2)).markFailed(eventId, "mto-maintenance is unavailable for 'start'", NOW.plus(Duration.ofMinutes(1)));
+            verify(events, org.mockito.Mockito.times(2)).markUnanswered(eventId, "mto-maintenance is unavailable for 'start'");
             verify(commands, org.mockito.Mockito.times(1)).issue(any(), any(), any());
             assertThat(meters.get(FieldMetrics.EVENT_SYNC).tag("outcome", "failed").counter().count()).isEqualTo(2.0);
+        }
+
+        /**
+         * Con el circuito abierto a mantenimiento ni se le pregunta: el evento espera a la pasada siguiente sin
+         * gastar un intento (si los gastara, una caida larga lo llevaria al tope sin haberlo intentado de verdad).
+         */
+        @Test
+        void anOpenCircuitDefersTheEventWithoutCountingAnAttempt() {
+            when(maintenance.startTask(orderId, taskId, shiftId, "campo.tecnico1"))
+                    .thenThrow(MaintenanceUnavailableException.circuitOpen("mto-maintenance is unavailable for 'start'", null));
+
+            assertThat(synchronizer.process(started(14))).isEqualTo(FieldEventSynchronizer.Outcome.DEFERRED);
+            assertAnswered(14, EventResult.Outcome.PENDING_SYNC, null);
+            assertThat(synchronizer.process(new SyncJob(eventId, started(14).context(), true))).isEqualTo(FieldEventSynchronizer.Outcome.DEFERRED);
+
+            verify(events, org.mockito.Mockito.times(2)).deferRetry(eventId, "mto-maintenance is unavailable for 'start'");
+            verify(events, never()).markUnanswered(any(), any());
+            verify(commands, org.mockito.Mockito.times(1)).issue(any(), any(), any());
+            assertThat(meters.get(FieldMetrics.EVENT_SYNC).tag("outcome", "deferred").counter().count()).isEqualTo(2.0);
+        }
+
+        /**
+         * El ultimo intento sin respuesta abandona el evento: el dispositivo recibe un REJECTED definitivo con
+         * su motivo (ya no le llegara otro resultado), tambien en un reintento, y queda contado en la metrica.
+         */
+        @Test
+        void theLastUnansweredAttemptAbandonsTheEventAndTellsTheDeviceItIsFinal() {
+            when(maintenance.startTask(orderId, taskId, shiftId, "campo.tecnico1")).thenThrow(new MaintenanceUnavailableException("no answer"));
+            when(events.markUnanswered(eventId, "no answer")).thenReturn(true);
+
+            assertThat(synchronizer.process(new SyncJob(eventId, started(15).context(), true))).isEqualTo(FieldEventSynchronizer.Outcome.ABANDONED);
+
+            assertAnswered(15, EventResult.Outcome.REJECTED, FieldEventSynchronizer.SYNC_ABANDONED);
+            assertThat(meters.get(FieldMetrics.EVENT_SYNC).tag("outcome", "abandoned").counter().count()).isEqualTo(1.0);
+            assertThat(meters.find(FieldMetrics.EVENT_SYNC).tag("outcome", "failed").counter()).isNull();
+        }
+
+        /** La espera tras un intento sin respuesta se dobla con cada uno, desde el intervalo y hasta el techo; sin techo dicho, 30 min. */
+        @Test
+        void theWaitAfterAnUnansweredAttemptDoublesFromTheIntervalUpToTheCeiling() {
+            MaintenanceProperties.SyncRetry retry = new MaintenanceProperties.SyncRetry(true, Duration.ofMinutes(1), Duration.ofMinutes(10), 8);
+
+            assertThat(java.util.stream.IntStream.rangeClosed(1, 6).mapToObj(retry::delayAfter))
+                    .containsExactly(Duration.ofMinutes(1), Duration.ofMinutes(2), Duration.ofMinutes(4), Duration.ofMinutes(8), Duration.ofMinutes(10),
+                            Duration.ofMinutes(10));
+            assertThat(retry.delayAfter(0)).isEqualTo(Duration.ofMinutes(1));
+            assertThat(retry.delayAfter(Integer.MAX_VALUE)).as("sin desbordar").isEqualTo(Duration.ofMinutes(10));
+
+            MaintenanceProperties.SyncRetry defaults = MAINTENANCE.syncRetry();
+            assertThat(defaults.maxInterval()).isEqualTo(Duration.ofMinutes(30));
+            assertThat(defaults.maxAttempts()).isEqualTo(30);
+            assertThatThrownBy(() -> new MaintenanceProperties.SyncRetry(true, Duration.ofMinutes(5), Duration.ofMinutes(1), 8))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new MaintenanceProperties.SyncRetry(true, Duration.ZERO, null, 8)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new MaintenanceProperties.SyncRetry(true, Duration.ofMinutes(1), null, -1))
+                    .isInstanceOf(IllegalArgumentException.class);
         }
 
         /** La tarea no se pudo leer para reconciliar: tampoco es una respuesta, y se reintenta. */
@@ -1256,7 +1312,7 @@ class BusinessLayerTest {
 
             assertThat(synchronizer.process(started(12))).isEqualTo(FieldEventSynchronizer.Outcome.FAILED);
 
-            verify(events).markFailed(eventId, "circuit open", NOW.plus(Duration.ofMinutes(1)));
+            verify(events).markUnanswered(eventId, "circuit open");
         }
 
         /** La posesion se cerro mientras el evento esperaba: el resultado queda apuntado y no hay a quien contestar. */
@@ -1281,7 +1337,7 @@ class BusinessLayerTest {
         }
     }
 
-    /** Una pasada del reintento: en orden, por lotes, y parando en el primero que mantenimiento no contesta. */
+    /** Una pasada del reintento: en orden, por lotes; un evento sin respuesta retiene a su dispositivo, y solo una caida general para la pasada. */
     @Nested
     class SyncRetry {
 
@@ -1309,22 +1365,98 @@ class BusinessLayerTest {
         }
 
         private SyncJob job(long sequence) {
-            return new SyncJob(UUID.randomUUID(), context(UUID.randomUUID(), UUID.randomUUID(), "dev-1", message("dev-1", sequence)
+            return job("dev-1", sequence);
+        }
+
+        private SyncJob job(String deviceId, long sequence) {
+            return new SyncJob(UUID.randomUUID(), context(UUID.randomUUID(), UUID.randomUUID(), deviceId, message(deviceId, sequence)
                     .setTaskStarted(TaskStarted.getDefaultInstance()).build()), true);
         }
 
+        /**
+         * Un evento que mantenimiento no contesta retiene lo que queda de su dispositivo en la pasada (no se
+         * adelanta el fin de una tarea a su inicio), y los demas dispositivos siguen. Antes la pasada entera se
+         * paraba ahi, y un solo evento sin respuesta dejaba sin sincronizar a todos los equipos.
+         */
         @Test
-        void aPassResolvesWhatMaintenanceAnswersAndStopsAtTheFirstEventItDoesNot() {
+        void anEventMaintenanceDoesNotAnswerHoldsTheRestOfItsDeviceAndTheOtherDevicesGoOn() {
             SyncJob first = job(1);
-            SyncJob second = job(2);
-            SyncJob third = job(3);
-            when(events.dueForRetry(FieldEventSyncRetryServiceImpl.BATCH_SIZE)).thenReturn(List.of(first, second, third));
-            when(synchronizer.process(first)).thenReturn(FieldEventSynchronizer.Outcome.SYNCED);
-            when(synchronizer.process(second)).thenReturn(FieldEventSynchronizer.Outcome.FAILED);
+            SyncJob unanswered = job(2);
+            SyncJob behind = job(3);
+            SyncJob other = job("dev-2", 1);
+            SyncJob another = job("dev-3", 1);
+            when(events.dueForRetry(FieldEventSyncRetryServiceImpl.BATCH_SIZE)).thenReturn(List.of(first, unanswered, behind, other, another));
+            when(synchronizer.process(any())).thenReturn(FieldEventSynchronizer.Outcome.SYNCED);
+            when(synchronizer.process(unanswered)).thenReturn(FieldEventSynchronizer.Outcome.FAILED);
+
+            assertThat(retry.retryDue()).isEqualTo(3);
+
+            verify(synchronizer, never()).process(behind);
+            verify(events, never()).claimForRetry(behind.eventId());
+            verify(synchronizer).process(other);
+            verify(synchronizer).process(another);
+        }
+
+        /**
+         * Dos eventos seguidos sin respuesta (de dos dispositivos: del primero ya no se toca nada) es
+         * mantenimiento caido: la pasada se deja. Uno contestado entre medias pone la cuenta a cero.
+         */
+        @Test
+        void twoEventsInARowWithoutAnAnswerStopThePassAndAnAnsweredOneInBetweenDoesNot() {
+            SyncJob one = job("dev-1", 1);
+            SyncJob two = job("dev-2", 1);
+            SyncJob three = job("dev-3", 1);
+            SyncJob four = job("dev-4", 1);
+            SyncJob five = job("dev-5", 1);
+            when(events.dueForRetry(FieldEventSyncRetryServiceImpl.BATCH_SIZE)).thenReturn(List.of(one, two, three, four, five));
+            when(synchronizer.process(any())).thenReturn(FieldEventSynchronizer.Outcome.FAILED);
+            when(synchronizer.process(two)).thenReturn(FieldEventSynchronizer.Outcome.SYNCED);
 
             assertThat(retry.retryDue()).isEqualTo(1);
 
-            verify(synchronizer, never()).process(third);
+            verify(synchronizer).process(three);
+            verify(synchronizer).process(four);
+            verify(synchronizer, never()).process(five);
+            verify(events, never()).claimForRetry(five.eventId());
+        }
+
+        /** Con el circuito abierto no se le pregunta a nadie mas: la pasada acaba en el primero. */
+        @Test
+        void anOpenCircuitEndsThePassAtOnce() {
+            SyncJob deferred = job("dev-1", 1);
+            SyncJob other = job("dev-2", 1);
+            when(events.dueForRetry(FieldEventSyncRetryServiceImpl.BATCH_SIZE)).thenReturn(List.of(deferred, other));
+            when(synchronizer.process(deferred)).thenReturn(FieldEventSynchronizer.Outcome.DEFERRED);
+
+            assertThat(retry.retryDue()).isZero();
+
+            verify(synchronizer, never()).process(other);
+            verify(events, never()).claimForRetry(other.eventId());
+        }
+
+        /**
+         * Un evento abandonado esta resuelto, como uno rechazado: lo que sigue de su dispositivo pasa (retenerlo
+         * para siempre detras de uno que ya nadie reintenta seria perder la noche entera de ese dispositivo).
+         * Pero mantenimiento tampoco lo contesto, asi que cuenta para la caida general.
+         */
+        @Test
+        void anAbandonedEventLetsTheRestOfItsDeviceThroughButCountsAsUnanswered() {
+            SyncJob abandoned = job(1);
+            SyncJob next = job(2);
+            when(events.dueForRetry(FieldEventSyncRetryServiceImpl.BATCH_SIZE)).thenReturn(List.of(abandoned, next));
+            when(synchronizer.process(abandoned)).thenReturn(FieldEventSynchronizer.Outcome.ABANDONED);
+            when(synchronizer.process(next)).thenReturn(FieldEventSynchronizer.Outcome.SYNCED);
+
+            assertThat(retry.retryDue()).isEqualTo(1);
+            verify(synchronizer).process(next);
+
+            SyncJob unanswered = job("dev-2", 1);
+            SyncJob never = job("dev-3", 1);
+            when(events.dueForRetry(FieldEventSyncRetryServiceImpl.BATCH_SIZE)).thenReturn(List.of(abandoned, unanswered, never));
+            when(synchronizer.process(unanswered)).thenReturn(FieldEventSynchronizer.Outcome.FAILED);
+
+            assertThat(retry.retryDue()).isZero();
+            verify(synchronizer, never()).process(never);
         }
 
         @Test
@@ -1409,17 +1541,23 @@ class BusinessLayerTest {
             verify(synchronizer, never()).process(any());
         }
 
-        /** Lo que se escapa del sincronizador (la base al apuntar) deja el evento FAILED y corta la pasada. */
+        /**
+         * Lo que se escapa del sincronizador (la base al apuntar) es un intento sin respuesta de ese evento, con
+         * su espera y su tope: retiene a su dispositivo y los demas siguen.
+         */
         @Test
-        void anUnexpectedFailureIsRecordedOnTheEventAndEndsThePass() {
+        void anUnexpectedFailureIsAnUnansweredAttemptOfThatEventAndHoldsItsDeviceOnly() {
             SyncJob broken = job(1);
-            when(events.dueForRetry(FieldEventSyncRetryServiceImpl.BATCH_SIZE)).thenReturn(List.of(broken, job(2)));
+            SyncJob behind = job(2);
+            SyncJob other = job("dev-2", 1);
+            when(events.dueForRetry(FieldEventSyncRetryServiceImpl.BATCH_SIZE)).thenReturn(List.of(broken, behind, other));
             when(synchronizer.process(broken)).thenThrow(new IllegalStateException("boom"));
+            when(synchronizer.process(other)).thenReturn(FieldEventSynchronizer.Outcome.SYNCED);
 
-            assertThat(retry.retryDue()).isZero();
+            assertThat(retry.retryDue()).isEqualTo(1);
 
-            verify(events).markFailed(broken.eventId(), "java.lang.IllegalStateException: boom", NOW.plus(Duration.ofMinutes(1)));
-            verify(synchronizer, org.mockito.Mockito.times(1)).process(any());
+            verify(events).markUnanswered(broken.eventId(), "java.lang.IllegalStateException: boom");
+            verify(synchronizer, never()).process(behind);
         }
     }
 

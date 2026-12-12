@@ -1476,6 +1476,113 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
         }
 
         /**
+         * Un evento que mantenimiento no contesta retiene a su dispositivo, no a los demas: en la misma pasada
+         * el evento de otro equipo, que llego despues, se sincroniza. Antes la pasada se paraba en el primero
+         * sin respuesta y nadie mas sincronizaba. El que sigue sin respuesta espera cada vez mas.
+         */
+        @Test
+        void anEventMaintenanceDoesNotAnswerHoldsItsOwnDeviceAndAnotherTeamIsSyncedInTheSamePass() {
+            UUID stuckShift = UUID.randomUUID();
+            UUID otherShift = UUID.randomUUID();
+            Possession possession = open(stuckShift, otherShift);
+            UUID stuckOrder = UUID.randomUUID();
+            UUID stuckTask = UUID.randomUUID();
+            String stuckDevice = "dev-stuck-" + UUID.randomUUID();
+            String otherDevice = "dev-free-" + UUID.randomUUID();
+            when(maintenance.startTask(stuckOrder, stuckTask, stuckShift, TECHNICIAN))
+                    .thenThrow(new MaintenanceUnavailableException("mto-maintenance answered 500 to 'start task'"));
+            when(maintenance.startTask(orderId, taskId, otherShift, TECHNICIAN))
+                    .thenThrow(new MaintenanceUnavailableException("mto-maintenance is unavailable for 'start task'"))
+                    .thenReturn(task(taskId, "IN_PROGRESS"));
+            DeviceClient stuck = DeviceClient.join(channel, TestTokens.technician(TECHNICIAN), stuckDevice, stuckShift, 0);
+            stuck.awaitWelcome();
+            long stuckSequence = stuck.taskStarted(stuckOrder.toString(), stuckTask.toString());
+            assertThat(stuck.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+            DeviceClient other = DeviceClient.join(channel, TestTokens.technician(TECHNICIAN), otherDevice, otherShift, 0);
+            other.awaitWelcome();
+            long otherSequence = other.taskStarted(orderId.toString(), taskId.toString());
+            assertThat(other.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(stored(stuckDevice, stuckSequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
+                assertThat(stored(otherDevice, otherSequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
+            });
+            // Vencen los dos; el que no va a tener respuesta llego antes y va delante en la pasada.
+            events.markFailed(stored(stuckDevice, stuckSequence).getId(), "due now", Instant.now().minusSeconds(1));
+            events.markFailed(stored(otherDevice, otherSequence).getId(), "due now", Instant.now().minusSeconds(1));
+
+            assertThat(retryService.retryDue()).isGreaterThanOrEqualTo(1);
+
+            FieldCommand result = other.nextEventResult();
+            assertThat(result.getEventResult().getSequence()).isEqualTo(otherSequence);
+            assertThat(result.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.APPLIED);
+            assertThat(stored(otherDevice, otherSequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.SYNCED);
+            FieldEventRecord unanswered = stored(stuckDevice, stuckSequence);
+            assertThat(unanswered.getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
+            assertThat(unanswered.getSyncAttempts()).isEqualTo(3);
+            assertThat(unanswered.getNextAttemptAt()).as("tras el tercer intento, cuatro minutos y no uno")
+                    .isAfter(Instant.now().plus(Duration.ofMinutes(3)));
+            assertThat(stuck.pending()).as("un reintento sin respuesta no vuelve a avisar").isZero();
+            supervisor().closePossession(close(possession, true, "limpieza"));
+        }
+
+        /**
+         * El evento que mantenimiento no contesta en ninguno de sus intentos se abandona: deja de reintentarse,
+         * el dispositivo recibe un REJECTED definitivo con su motivo (tambien si lo reenvia), y el siguiente
+         * evento de ese dispositivo, que esperaba detras, pasa.
+         */
+        @Test
+        void anEventThatExhaustsItsAttemptsIsAbandonedTheDeviceHearsItIsFinalAndItsNextEventGoesThrough() {
+            UUID shift = UUID.randomUUID();
+            Possession possession = open(shift);
+            UUID poisonOrder = UUID.randomUUID();
+            UUID poisonTask = UUID.randomUUID();
+            String deviceId = "dev-abandon-" + UUID.randomUUID();
+            when(maintenance.startTask(poisonOrder, poisonTask, shift, TECHNICIAN))
+                    .thenThrow(new MaintenanceUnavailableException("mto-maintenance answered 500 to 'start task'"));
+            when(maintenance.startTask(orderId, taskId, shift, TECHNICIAN))
+                    .thenThrow(new MaintenanceUnavailableException("mto-maintenance is unavailable for 'start task'"))
+                    .thenReturn(task(taskId, "IN_PROGRESS"));
+            DeviceClient device = DeviceClient.join(channel, TestTokens.technician(TECHNICIAN), deviceId, shift, 0);
+            device.awaitWelcome();
+            long poison = device.taskStarted(poisonOrder.toString(), poisonTask.toString());
+            assertThat(device.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+            long next = device.taskStarted(orderId.toString(), taskId.toString());
+            assertThat(device.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(stored(deviceId, poison).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
+                assertThat(stored(deviceId, next).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
+            });
+            UUID poisonId = stored(deviceId, poison).getId();
+            // Los intentos que le quedan menos uno, sin esperar sus horas; el ultimo lo gasta la pasada.
+            while (stored(deviceId, poison).getSyncAttempts() < 28) {
+                assertThat(events.markUnanswered(poisonId, "no answer")).isFalse();
+            }
+            events.markFailed(poisonId, "due now", Instant.now().minusSeconds(1));
+            events.markFailed(stored(deviceId, next).getId(), "due now", Instant.now().minusSeconds(1));
+
+            assertThat(retryService.retryDue()).isGreaterThanOrEqualTo(1);
+
+            FieldCommand abandoned = device.nextEventResult();
+            assertThat(abandoned.getEventResult().getSequence()).isEqualTo(poison);
+            assertThat(abandoned.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.REJECTED);
+            assertThat(abandoned.getEventResult().getReason()).isEqualTo(FieldEventSynchronizer.SYNC_ABANDONED);
+            FieldCommand applied = device.nextEventResult();
+            assertThat(applied.getEventResult().getSequence()).as("lo que esperaba detras pasa en la misma pasada").isEqualTo(next);
+            assertThat(applied.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.APPLIED);
+            FieldEventRecord terminal = stored(deviceId, poison);
+            assertThat(terminal.getSyncStatus()).isEqualTo(FieldEventSyncStatus.ABANDONED);
+            assertThat(terminal.getSyncAttempts()).isEqualTo(30);
+            assertThat(terminal.getNextAttemptAt()).isNull();
+            assertThat(events.claimForRetry(poisonId)).as("no se reintenta mas").isFalse();
+
+            device.taskStarted(poison, poisonOrder.toString(), poisonTask.toString());
+            FieldCommand resent = device.nextEventResult();
+            assertThat(resent.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.REJECTED);
+            assertThat(resent.getEventResult().getReason()).isEqualTo(FieldEventSynchronizer.SYNC_ABANDONED);
+            supervisor().closePossession(close(possession, true, "limpieza"));
+        }
+
+        /**
          * Dos replicas con la pasada del reintento a la vez sobre el mismo evento vencido: una tiene el
          * cerrojo y la otra no hace nada, asi que mantenimiento oye el reintento una sola vez. Y la cola
          * de trabajo no vuelve a contar un evento que el reintento ya se quedo.

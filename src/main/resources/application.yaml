@@ -282,4 +282,10 @@ app:
       timeout: ${APP_MAINTENANCE_CB_TIMEOUT:10s}
     sync-retry:
       enabled: ${APP_MAINTENANCE_SYNC_RETRY_ENABLED:true}
+      # Cada cuanto corre una pasada, y lo que espera un evento tras su primer intento sin respuesta.
       interval: ${APP_MAINTENANCE_SYNC_RETRY_INTERVAL:PT1M}
+      # La espera de un evento se dobla con cada intento sin respuesta, hasta este techo.
+      max-interval: ${APP_MAINTENANCE_SYNC_RETRY_MAX_INTERVAL:PT30M}
+      # Intentos sin respuesta tras los que un evento queda ABANDONED y deja de reintentarse (con estos
+      # valores, unas trece horas). Con el circuito abierto no se pregunta y no se gasta ninguno.
+      max-attempts: ${APP_MAINTENANCE_SYNC_RETRY_MAX_ATTEMPTS:30}

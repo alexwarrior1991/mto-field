@@ -8,6 +8,8 @@ public class MaintenanceUnavailableException extends BusinessException {
 
     public static final String REASON = "MAINTENANCE_UNAVAILABLE";
 
+    private boolean circuitOpen;
+
     public MaintenanceUnavailableException(String message) {
         super(REASON, message);
     }
@@ -15,5 +17,19 @@ public class MaintenanceUnavailableException extends BusinessException {
     public MaintenanceUnavailableException(String message, Throwable cause) {
         super(REASON, message);
         initCause(cause);
+    }
+
+    /**
+     * El circuito 'maintenance' esta abierto: la llamada ni siquiera salio. No es un intento contra
+     * mto-maintenance, y quien reintenta no lo cuenta como tal.
+     */
+    public static MaintenanceUnavailableException circuitOpen(String message, Throwable cause) {
+        MaintenanceUnavailableException exception = new MaintenanceUnavailableException(message, cause);
+        exception.circuitOpen = true;
+        return exception;
+    }
+
+    public boolean isCircuitOpen() {
+        return circuitOpen;
     }
 }

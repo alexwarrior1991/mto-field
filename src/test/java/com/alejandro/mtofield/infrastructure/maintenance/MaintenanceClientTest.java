@@ -275,11 +275,15 @@ class MaintenanceClientTest {
                 .contentType(MediaType.TEXT_PLAIN).body("upstream down"));
 
         assertThatThrownBy(() -> client.findShift(shiftId)).isInstanceOf(MaintenanceUnavailableException.class);
-        assertThatThrownBy(() -> client.findShift(shiftId)).isInstanceOf(MaintenanceUnavailableException.class).hasMessageContaining("upstream down");
+        MaintenanceUnavailableException down = catchThrowableOfType(MaintenanceUnavailableException.class, () -> client.findShift(shiftId));
+        assertThat(down).hasMessageContaining("upstream down");
+        assertThat(down.isCircuitOpen()).as("mantenimiento contesto mal: es un intento").isFalse();
         assertThat(circuit()).isEqualTo(CircuitBreaker.State.OPEN);
 
         // Tercera llamada: el servidor simulado no espera nada mas, asi que si llegara fallaria el test.
-        assertThatThrownBy(() -> client.findShift(shiftId)).isInstanceOf(MaintenanceUnavailableException.class).hasMessageContaining("unavailable");
+        MaintenanceUnavailableException notAsked = catchThrowableOfType(MaintenanceUnavailableException.class, () -> client.findShift(shiftId));
+        assertThat(notAsked).hasMessageContaining("unavailable");
+        assertThat(notAsked.isCircuitOpen()).as("la llamada no salio: quien reintenta no la cuenta como un intento").isTrue();
         server.verify();
     }
 

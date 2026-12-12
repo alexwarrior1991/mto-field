@@ -247,14 +247,24 @@ so a lost answer comes back as a 409 `TRN-001` and is **reconciled by reading th
 | `TaskStarted` | 409 `TRN-001` and the task is `IN_PROGRESS` or `COMPLETED` | `SYNCED` (the answer was lost, or another device of the team started it) |
 | `TaskCompleted` | 409 `TRN-001` and the task is `COMPLETED` | `SYNCED` |
 | any | any other 4xx of business (`TRN-001` with the task `PENDING`/`CANCELLED`, `SHF-001`, `MO-404`, `VAL-001`...), ids that are not UUIDs | `REJECTED` with `<code>: <message>` in `last_error` and in the `EventResult`; never retried |
-| any | no answer (network, timeout, 5xx, circuit open, 401/403 of the service account) | `FAILED`, `next_attempt_at = now + interval`; the first attempt answers `EventResult{PENDING_SYNC}`, a retry only answers when it resolves |
+| any | no answer (network, timeout, 5xx, 401/403 of the service account) | `FAILED`, the attempt counted, `next_attempt_at = now + interval × 2^(attempts-1)` up to `max-interval`; the first attempt answers `EventResult{PENDING_SYNC}`, a retry only answers when it resolves |
+| any | no answer at the attempt that reaches `sync-retry.max-attempts` (30) | `ABANDONED` (`V6`), never retried, a WARN, `field.event.sync{outcome="abandoned"}` and `EventResult{REJECTED, "SYNC_ABANDONED: …"}` |
+| any | the circuit `maintenance` is open (`MaintenanceUnavailableException.isCircuitOpen()`): nobody was asked | `DEFERRED`: `FAILED` for the next pass **without counting an attempt** (`deferRetry`) |
 
 `mto-maintenance` accepts completing a `PENDING` task (it sets the start itself), so a completion
 that overtakes a start left `FAILED` is applied, and that start, when retried, finds the task
 completed and counts as applied. The retry (`FieldEventSyncRetryServiceImpl`) takes the `FAILED`
 and the `PENDING` events whose `next_attempt_at` has passed, in order of arrival and in batches,
-and stops at the first one `mto-maintenance` does not answer, like the stock retry of
-`mto-maintenance`. A possession closed while an event waited has nobody to answer: the outcome is
+and **an event `mto-maintenance` does not answer holds its own device, not the others**: the pass skips
+what is left of that device and goes on. It stops altogether only at a general outage: the circuit open
+(`DEFERRED`), or two events in a row without an answer (`UNANSWERED_IN_A_ROW_TO_STOP`). It used to stop
+at the first `FAILED`, retry every minute for ever, and one event `mto-maintenance` could not answer
+kept every device from synchronizing. An `ABANDONED` event is resolved for its device, like a
+`REJECTED` one: the later events of the device go through (`mto-maintenance` accepts a completion
+whose start never arrived; holding them for ever would lose the device's whole night for one event),
+and `docs/03-database.md` says how to queue it again by hand. The attempt count, the backoff and the
+terminal state are decided inside one statement (`FieldEventRepository.markUnanswered`), never
+read-then-write. A possession closed while an event waited has nobody to answer: the outcome is
 recorded and the `EventResult` is skipped. `field.event.sync` counts the outcomes.
 
 **Each task event is told to `mto-maintenance` by one owner, and the row says who**
@@ -275,8 +285,7 @@ recorded and the `EventResult` is skipped. `field.event.sync` counts the outcome
   advisory lock of `SessionAdvisoryLock` (the one of `mto-maintenance`'s stock retry: one
   connection set aside outside any transaction, released with the session if the replica dies),
   and a replica that does not get it does nothing that time. A lock and not `SKIP LOCKED` over the
-  batch: sharing the batch out between replicas breaks the arrival order and "stop at the first
-  one". A new path that tells `mto-maintenance` about a stored event claims it first.
+  batch: sharing the batch out between replicas breaks the arrival order. A new path that tells `mto-maintenance` about a stored event claims it first.
 
 ### Streams
 
@@ -523,13 +532,15 @@ limit again or trim the realm's claims; it is a reason not to grow them careless
   (the services with mocked repositories: open and close, `issue` with the key and the re-read
   after a violation, acks, clear-of-track, task events and their resend, the board and its
   coalescing, the wiring of each mode of the switch, the outcome table of
-  `MaintenanceEventSynchronizer` with a mocked client and one pass of the retry, two passes at
-  once and an event its work queue holds);
+  `MaintenanceEventSynchronizer` with a mocked client (an open circuit that counts no attempt, the
+  last attempt that abandons) and one pass of the retry, two passes at
+  once, an event its work queue holds, an unanswered event that holds its device only, two in a row
+  that stop the pass and an abandoned one that lets its device through);
   `MaintenanceClientTest` (`MockRestServiceServer`: the routes and bodies of the `mto-maintenance`
   contract, what is read from its answers, a rejection with its code that leaves the circuit
   closed, an outage that opens it, the service-account token going out without an HTTP request);
   `FieldRepositoryDataJpaTest` (the gapless sequence with two threads and a rollback, the watermark,
-  the partial index, the native updates, the device binding with eight users joining at once, the claims of a task
+  the partial index, the native updates, the backoff and the `ABANDONED` of `markUnanswered`, the device binding with eight users joining at once, the claims of a task
   event (its queue or the retry, never both; nothing offered behind an earlier one of its device) and eight retry
   passes at once with the session lock; its possession codes are random because the gRPC tests
   share the database); `SecurityLayerTest` (converter, audience, `CurrentUserService` with the

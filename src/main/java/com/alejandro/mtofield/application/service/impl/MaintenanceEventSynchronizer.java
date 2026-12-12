@@ -42,7 +42,8 @@ import java.util.UUID;
  * completar una tarea {@code PENDING} (le pone el inicio), asi que un fin que adelanta a un inicio
  * que quedo FAILED se aplica igual, y ese inicio, al reintentarse, encuentra la tarea completada.</p>
  *
- * <p>Lo que no contesta queda FAILED hasta el siguiente intento; solo el primero avisa al
+ * <p>Lo que no contesta queda FAILED hasta el siguiente intento, cada vez mas espaciado, y
+ * ABANDONED al agotar el tope de intentos; solo el primero avisa al
  * dispositivo con {@code PENDING_SYNC}, los reintentos contestan cuando se resuelve. Una posesion
  * que se cerro mientras tanto no tiene a quien contestar: el evento queda igualmente como quedo.</p>
  */
@@ -180,10 +181,29 @@ class MaintenanceEventSynchronizer implements FieldEventSynchronizer {
         return Outcome.REJECTED;
     }
 
+    /**
+     * Sin respuesta. Con el circuito abierto la llamada ni salio: el evento espera a la pasada
+     * siguiente sin gastar un intento. Si salio, el intento cuenta, la espera hasta el siguiente crece
+     * y, agotado el tope, el evento se abandona: el dispositivo recibe un REJECTED definitivo con
+     * {@link #SYNC_ABANDONED}, porque ya no le llegara otro resultado.
+     */
     private Outcome failed(SyncJob job, MaintenanceUnavailableException unavailable) {
-        LOGGER.warn("Event {}/{} could not be synchronized ({}): retry after {}", job.context().deviceId(), job.context().sequence(),
-                unavailable.getMessage(), properties.syncRetry().interval());
-        events.markFailed(job.eventId(), unavailable.getMessage(), clock.instant().plus(properties.syncRetry().interval()));
+        if (unavailable.isCircuitOpen()) {
+            LOGGER.info("Event {}/{} not passed on: the circuit is open; it waits for the next pass", job.context().deviceId(),
+                    job.context().sequence());
+            events.deferRetry(job.eventId(), unavailable.getMessage());
+            metrics.recordSync(Outcome.DEFERRED);
+            if (!job.retry()) {
+                answer(job.context(), EventResult.Outcome.PENDING_SYNC, null);
+            }
+            return Outcome.DEFERRED;
+        }
+        LOGGER.warn("Event {}/{} could not be synchronized ({})", job.context().deviceId(), job.context().sequence(), unavailable.getMessage());
+        if (events.markUnanswered(job.eventId(), unavailable.getMessage())) {
+            metrics.recordSync(Outcome.ABANDONED);
+            answer(job.context(), EventResult.Outcome.REJECTED, SYNC_ABANDONED);
+            return Outcome.ABANDONED;
+        }
         metrics.recordSync(Outcome.FAILED);
         if (!job.retry()) {
             answer(job.context(), EventResult.Outcome.PENDING_SYNC, null);

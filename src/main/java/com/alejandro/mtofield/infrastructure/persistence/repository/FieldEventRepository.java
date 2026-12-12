@@ -122,6 +122,48 @@ public interface FieldEventRepository extends JpaRepository<FieldEventRecord, UU
     int markRejected(@Param("id") UUID id, @Param("reason") String reason);
 
     /**
+     * Un intento que mto-maintenance no contesto, decidido en la propia sentencia: cuenta el intento y,
+     * si con el llega al tope, el evento queda ABANDONED (terminal, sin siguiente intento); si no,
+     * FAILED con el siguiente intento a su espera, que se dobla con cada intento ({@code baseSeconds} tras
+     * el primero) hasta {@code maxSeconds}. Devuelve como quedo, o vacio si ya no estaba pendiente.
+     */
+    @Query(value = """
+            update field_event
+               set sync_status = cast(case when sync_attempts + 1 >= :maxAttempts then 'ABANDONED' else 'FAILED' end as field_event_sync_status),
+                   sync_attempts = sync_attempts + 1,
+                   last_error = :error,
+                   next_attempt_at = case when sync_attempts + 1 >= :maxAttempts then null
+                                          else cast(:now as timestamptz)
+                                               + least(cast(:maxSeconds as double precision),
+                                                       cast(:baseSeconds as double precision) * power(2, least(sync_attempts, 40)))
+                                                 * interval '1 second'
+                                     end,
+                   updated_at = now()
+             where id = :id
+               and sync_status in ('PENDING', 'FAILED')
+            returning cast(sync_status as text)
+            """, nativeQuery = true)
+    Optional<String> markUnanswered(@Param("id") UUID id, @Param("error") String error, @Param("now") Instant now,
+                                    @Param("baseSeconds") long baseSeconds, @Param("maxSeconds") long maxSeconds,
+                                    @Param("maxAttempts") int maxAttempts);
+
+    /**
+     * El circuito estaba abierto y la llamada no salio: el evento queda FAILED (del reintento) para la
+     * pasada siguiente, <strong>sin contar un intento</strong>, porque a mto-maintenance no se le pregunto.
+     */
+    @Modifying
+    @Query(value = """
+            update field_event
+               set sync_status = 'FAILED',
+                   last_error = :error,
+                   next_attempt_at = :nextAttemptAt,
+                   updated_at = now()
+             where id = :id
+               and sync_status in ('PENDING', 'FAILED')
+            """, nativeQuery = true)
+    int deferRetry(@Param("id") UUID id, @Param("error") String error, @Param("nextAttemptAt") Instant nextAttemptAt);
+
+    /**
      * La cola de trabajo del dispositivo se queda el evento para su primer intento: solo si sigue
      * PENDING (el reintento no se lo ha quedado ya), y le alarga el plazo para que el reintento no
      * lo recoja mientras esta en vuelo. El recuento de filas es la respuesta.

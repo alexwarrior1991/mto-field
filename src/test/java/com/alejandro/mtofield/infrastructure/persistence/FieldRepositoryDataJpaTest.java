@@ -2,6 +2,8 @@ package com.alejandro.mtofield.infrastructure.persistence;
 
 import com.alejandro.mtofield.configuration.JpaAuditingConfiguration;
 import com.alejandro.mtofield.infrastructure.persistence.entity.FieldCommandRecord;
+import com.alejandro.mtofield.infrastructure.persistence.entity.FieldEventRecord;
+import com.alejandro.mtofield.infrastructure.persistence.entity.FieldEventSyncStatus;
 import com.alejandro.mtofield.infrastructure.persistence.entity.Possession;
 import com.alejandro.mtofield.infrastructure.persistence.entity.PossessionShift;
 import com.alejandro.mtofield.infrastructure.persistence.entity.PossessionStatus;
@@ -241,6 +243,54 @@ class FieldRepositoryDataJpaTest extends PostgreSQLTestContainer {
 
             assertThat(events.markSynced(inFlight)).isEqualTo(1);
             assertThat(events.findDueForSync(now, Limit.unlimited())).extracting(record -> record.getId()).contains(behind, other);
+        }
+
+        /**
+         * Un intento sin respuesta lo decide la sentencia: cuenta el intento y deja el siguiente a una espera
+         * que se dobla con cada uno, hasta el techo; el que llega al tope deja el evento ABANDONED, sin
+         * siguiente intento. Hasta V6 se reintentaba cada minuto para siempre. Abandonado ya no se reclama ni
+         * se mueve, y deja de retener a lo que sigue de su dispositivo.
+         */
+        @Test
+        void anUnansweredAttemptBacksOffExponentiallyUpToTheCeilingAndTheLastOneAbandonsTheEvent() {
+            Possession possession = possessions.saveAndFlush(possession());
+            Instant now = Instant.parse("2026-10-09T22:00:00Z");
+            String device = "dev-backoff-" + UUID.randomUUID();
+            UUID unanswered = insertTaskEvent(possession, device, 1, now.minusSeconds(5));
+            UUID behind = insertTaskEvent(possession, device, 2, now.minusSeconds(5));
+            int maxAttempts = 6;
+
+            long[] expectedWaits = {60, 120, 240, 300, 300};
+            for (int attempt = 1; attempt <= expectedWaits.length; attempt++) {
+                assertThat(events.markUnanswered(unanswered, "no answer #" + attempt, now, 60, 300, maxAttempts)).contains("FAILED");
+                entityManager.clear();
+                FieldEventRecord failed = events.findById(unanswered).orElseThrow();
+                assertThat(failed.getSyncAttempts()).isEqualTo(attempt);
+                assertThat(failed.getNextAttemptAt()).as("la espera tras el intento %d", attempt).isEqualTo(now.plusSeconds(expectedWaits[attempt - 1]));
+                assertThat(failed.getLastError()).isEqualTo("no answer #" + attempt);
+            }
+            assertThat(events.findDueForSync(now, Limit.unlimited())).extracting(FieldEventRecord::getId)
+                    .as("detras de uno sin resolver que espera su intento").doesNotContain(unanswered, behind);
+
+            assertThat(events.deferRetry(unanswered, "circuit open", now.plusSeconds(60))).isEqualTo(1);
+            entityManager.clear();
+            assertThat(events.findById(unanswered).orElseThrow().getSyncAttempts()).as("no preguntar no es un intento").isEqualTo(5);
+
+            assertThat(events.markUnanswered(unanswered, "no answer, last", now, 60, 300, maxAttempts)).contains("ABANDONED");
+            entityManager.clear();
+            assertThat(events.findById(unanswered)).get().satisfies(abandoned -> {
+                assertThat(abandoned.getSyncStatus()).isEqualTo(FieldEventSyncStatus.ABANDONED);
+                assertThat(abandoned.getSyncAttempts()).isEqualTo(maxAttempts);
+                assertThat(abandoned.getNextAttemptAt()).isNull();
+                assertThat(abandoned.getLastError()).isEqualTo("no answer, last");
+            });
+
+            assertThat(events.markUnanswered(unanswered, "again", now, 60, 300, maxAttempts)).as("terminal").isEmpty();
+            assertThat(events.claimForRetry(unanswered, now.plusSeconds(86_400), now.plusSeconds(86_500))).isZero();
+            assertThat(events.deferRetry(unanswered, "again", now)).isZero();
+            assertThat(events.markSynced(unanswered)).isZero();
+            assertThat(events.findDueForSync(now, Limit.unlimited())).extracting(FieldEventRecord::getId)
+                    .as("abandonado esta resuelto: lo que sigue de su dispositivo pasa").contains(behind).doesNotContain(unanswered);
         }
     }
 

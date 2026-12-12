@@ -86,7 +86,9 @@ Every RPC but `SyncBufferedEvents`, on one replica:
   code, or `FAILED` + `PENDING_SYNC` (`CLAUDE.md`, *Synchronization with `mto-maintenance`*).
 - `FieldEventSyncRetryServiceImpl` and `FieldEventSyncRetryConfiguration`: every
   `app.maintenance.sync-retry.interval`, the `FAILED` and the overdue `PENDING` events in order of
-  arrival, stopping at the first one `mto-maintenance` does not answer.
+  arrival, stopping at the first one `mto-maintenance` does not answer. (Since then an unanswered
+  event holds only its own device, waits longer after each attempt and is `ABANDONED` after
+  `max-attempts`; the pass stops only at a general outage. `02-domain-model.md`.)
 - `app.maintenance.enabled=true` in `dev`, in `.env.example`, in `compose.yaml`, in the CI smoke
   test and in the platform compose (`MTO_FIELD_MAINTENANCE_ENABLED`); the fail-fast bean is gone.
 - Tests: `MaintenanceClientTest` (the contract against `MockRestServiceServer`, the circuit, the

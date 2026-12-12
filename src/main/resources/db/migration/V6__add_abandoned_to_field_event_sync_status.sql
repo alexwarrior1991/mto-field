@@ -1,0 +1,13 @@
+-- Un evento de tarea que mto-maintenance no contesta intento tras intento deja de reintentarse al
+-- llegar al tope (app.maintenance.sync-retry.max-attempts) y queda ABANDONED: un estado terminal, como
+-- REJECTED, que ya no retiene a los eventos posteriores de su dispositivo. Hasta ahora se reintentaba
+-- cada minuto para siempre.
+--
+-- Solo se anade el valor: PostgreSQL (16 y 17) no deja usar un valor de enumerado en la misma
+-- transaccion que lo crea, asi que esta migracion no escribe ni indexa nada con el. El indice parcial
+-- idx_field_event_retry (PENDING, FAILED) no cambia: un ABANDONED no se reintenta.
+--
+-- Para volver a intentar uno a mano, una vez arreglada la causa:
+--   update field_event set sync_status = 'FAILED', sync_attempts = 0, next_attempt_at = now()
+--    where id = '...' and sync_status = 'ABANDONED';
+ALTER TYPE field_event_sync_status ADD VALUE IF NOT EXISTS 'ABANDONED';

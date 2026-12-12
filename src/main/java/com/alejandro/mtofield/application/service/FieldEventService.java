@@ -47,6 +47,21 @@ public interface FieldEventService {
 
     void markRejected(UUID eventId, String reason);
 
+    /**
+     * mto-maintenance no contesto este intento. El evento queda FAILED con su siguiente intento a una
+     * espera que se dobla con cada uno (hasta {@code sync-retry.max-interval}) o, si era el ultimo de
+     * {@code sync-retry.max-attempts}, ABANDONED: terminal, con su WARN y su metrica.
+     *
+     * @return {@code true} si quedo abandonado
+     */
+    boolean markUnanswered(UUID eventId, String error);
+
+    /**
+     * El circuito estaba abierto y a mto-maintenance no se le llego a preguntar: FAILED para la pasada
+     * siguiente, sin contar un intento.
+     */
+    void deferRetry(UUID eventId, String error);
+
     /** La marca de agua contigua del dispositivo: todo lo <= N esta guardado. */
     long contiguousWatermark(String deviceId);
 

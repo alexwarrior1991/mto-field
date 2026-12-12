@@ -15,7 +15,7 @@ no Envers (`07-auditing.md`).
 | `possession_status` | `OPEN`, `CLOSED` |
 | `field_command_kind` | `WINDOW_CHANGED`, `EVACUATE_NOW`, `SUPERVISOR_MESSAGE`, `EVENT_RESULT` |
 | `field_event_kind` | `TASK_STARTED`, `TASK_COMPLETED`, `COMMAND_ACK`, `CLEAR_OF_TRACK` |
-| `field_event_sync_status` | `NOT_REQUIRED`, `PENDING`, `SYNCED`, `FAILED`, `REJECTED` |
+| `field_event_sync_status` | `NOT_REQUIRED`, `PENDING`, `SYNCED`, `FAILED`, `REJECTED`, `ABANDONED` (`V6`) |
 
 Values match the Java enums one to one; adding a value is a migration
 (`ALTER TYPE … ADD VALUE`).
@@ -155,6 +155,24 @@ event be published once however many replicas run the watchdog.
 `List<…>` with `@JdbcTypeCode(SqlTypes.ARRAY)`. Empty for the shifts of a possession opened before
 and for a shift without a crew: the groups decide then.
 
+## `V6` · `ABANDONED`
+
+`ALTER TYPE field_event_sync_status ADD VALUE 'ABANDONED'`, and nothing else: PostgreSQL does not let a
+migration use an enum value in the transaction that adds it. A task event `mto-maintenance` did not
+answer in any of its `app.maintenance.sync-retry.max-attempts` attempts ends there, with
+`next_attempt_at` null, its `sync_attempts` and its `last_error`; the partial retry index does not
+include it. To queue one again by hand once the cause is fixed (it is retried at the next pass, behind
+nothing, with all its attempts):
+
+```sql
+update field_event set sync_status = 'FAILED', sync_attempts = 0, next_attempt_at = now()
+ where id = '…' and sync_status = 'ABANDONED';
+```
+
+Whether to do it is a judgement: the later events of that device were told to `mto-maintenance`
+meanwhile (a start abandoned whose completion went through is reconciled as applied; a completion of a
+task that was since cancelled is rejected).
+
 ## `V5` · `device_binding`
 
 Whose a device is: the user of the first `Join` with that `device_id` (`04-grpc-api.md`, *Security*).
@@ -200,6 +218,10 @@ Mapped read-only (`DeviceBindingRecord`, `@Immutable`).
   (the work queue's first attempt) and `update field_event set sync_status = 'FAILED', next_attempt_at = :lease
   where id = :id and sync_status in ('PENDING', 'FAILED') and next_attempt_at <= :now` (the retry), 1 row for
   whoever tells `mto-maintenance`, 0 for the rest (`02-domain-model.md`).
+- An unanswered attempt of a task event: one `update field_event … returning sync_status` that counts
+  the attempt and either leaves it `FAILED` with `next_attempt_at = now + least(max, interval × 2^attempts)`
+  or, at `max-attempts`, `ABANDONED` with no next attempt (`markUnanswered`); with the circuit open,
+  `deferRetry` moves `next_attempt_at` without counting.
 - The retry pass: `pg_try_advisory_lock` / `pg_advisory_unlock` on one connection set aside for the pass
   (`SessionAdvisoryLock`), so one replica runs it at a time; the key is the first 64 bits of the SHA-256 of
   `mto-field.sync-retry`.
