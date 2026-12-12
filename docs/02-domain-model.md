@@ -137,6 +137,22 @@ writing, because neither `start` nor `complete` is idempotent there:
   team of the night from synchronizing. The whole pass stops only at a general outage: the circuit
   open (nobody is asked, and **no attempt is counted**: `deferRetry`), or two events in a row without
   an answer.
+- **The devices whose oldest unresolved event has fewer attempts go first** (`findDueForSync`: ordered
+  by the `sync_attempts` of each device's head, then by arrival; every event of a device shares its
+  head's key, so a device keeps its own order, and between devices the order does not matter). The
+  pass gives up at two unanswered events in a row, and in plain order of arrival a head of events
+  `mto-maintenance` never answers (with the 30-minute ceiling, some sixty of them are due at any
+  time) spent those two attempts in every pass and the healthy events of other devices, arrived
+  later, were never reached. Now what is new goes ahead of the veterans of the backoff, so two fresh
+  events in a row without an answer do mean a general outage, and every unanswered attempt sends its
+  device further back: nothing waits behind another for ever.
+- **An attempt is counted once, and a notice that fails is not an attempt.** The synchronizer records
+  the outcome and then tells the device; an `EventResult` that cannot be issued (the database, the
+  pool) is a WARN and the recorded outcome stands. It used to escape to the retry, which counted the
+  same call to `mto-maintenance` again (two attempts, the wait doubled twice, an `ABANDONED` event
+  reported as `FAILED`). The device learns the outcome when it resends the event. Whatever does escape
+  the synchronizer (the outcome could not be recorded) is one unanswered attempt, in the work queue
+  as in the retry (`markUnanswered`: the same backoff and the same ceiling).
 - **The wait grows and ends.** After its n-th unanswered attempt an event is due again in
   `interval × 2^(n-1)`, up to `max-interval` (1, 2, 4, 8, 16, 30, 30… minutes), decided with the
   attempt count inside the writing statement (`markUnanswered`). The attempt that reaches

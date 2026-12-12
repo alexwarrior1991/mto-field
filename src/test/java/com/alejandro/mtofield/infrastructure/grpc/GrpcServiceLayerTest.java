@@ -1351,6 +1351,9 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
         @Autowired
         private FieldEventService events;
 
+        @Autowired
+        private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
         private final UUID orderId = UUID.randomUUID();
         private final UUID taskId = UUID.randomUUID();
 
@@ -1374,6 +1377,12 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
 
         private FieldEventRecord stored(String deviceId, long sequence) {
             return eventRepository.findByDeviceIdAndSequence(deviceId, sequence).orElseThrow();
+        }
+
+        /** Vence ya el siguiente intento de un evento, sin contarle uno: el reloj de la espera, adelantado. */
+        private void dueNow(UUID eventId) {
+            new org.springframework.transaction.support.TransactionTemplate(transactionManager)
+                    .executeWithoutResult(status -> eventRepository.deferRetry(eventId, "due now", Instant.now().minusSeconds(1)));
         }
 
         @Test
@@ -1464,7 +1473,7 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
             });
 
             // Vence el siguiente intento y mantenimiento ha vuelto.
-            events.markFailed(stored(deviceId, sequence).getId(), "due now", Instant.now().minusSeconds(1));
+            dueNow(stored(deviceId, sequence).getId());
             retryService.retryDue();
 
             FieldCommand result = device.nextEventResult();
@@ -1507,8 +1516,8 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
                 assertThat(stored(otherDevice, otherSequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
             });
             // Vencen los dos; el que no va a tener respuesta llego antes y va delante en la pasada.
-            events.markFailed(stored(stuckDevice, stuckSequence).getId(), "due now", Instant.now().minusSeconds(1));
-            events.markFailed(stored(otherDevice, otherSequence).getId(), "due now", Instant.now().minusSeconds(1));
+            dueNow(stored(stuckDevice, stuckSequence).getId());
+            dueNow(stored(otherDevice, otherSequence).getId());
 
             assertThat(retryService.retryDue()).isGreaterThanOrEqualTo(1);
 
@@ -1518,10 +1527,69 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
             assertThat(stored(otherDevice, otherSequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.SYNCED);
             FieldEventRecord unanswered = stored(stuckDevice, stuckSequence);
             assertThat(unanswered.getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
-            assertThat(unanswered.getSyncAttempts()).isEqualTo(3);
-            assertThat(unanswered.getNextAttemptAt()).as("tras el tercer intento, cuatro minutos y no uno")
-                    .isAfter(Instant.now().plus(Duration.ofMinutes(3)));
+            assertThat(unanswered.getSyncAttempts()).isEqualTo(2);
+            assertThat(unanswered.getNextAttemptAt()).as("tras el segundo intento, dos minutos y no uno")
+                    .isAfter(Instant.now().plus(Duration.ofSeconds(90)));
             assertThat(stuck.pending()).as("un reintento sin respuesta no vuelve a avisar").isZero();
+            // La base de los tests es compartida: no se deja un evento sin respuesta para la pasada de otro.
+            events.markRejected(unanswered.getId(), "test cleanup");
+            supervisor().closePossession(close(possession, true, "limpieza"));
+        }
+
+        /**
+         * La pasada se deja a los dos eventos seguidos sin respuesta, y atiende primero a los dispositivos cuyo
+         * evento mas antiguo lleva menos intentos. Tres equipos con un evento que mantenimiento nunca contesta,
+         * veteranos de la espera, y otro equipo con un evento nuevo que llego despues: se sincroniza en esa
+         * pasada. Por orden de llegada a secas, los dos primeros veteranos gastaban la pasada, en esta y en
+         * todas las siguientes, y el evento sano no se alcanzaba nunca.
+         */
+        @Test
+        void eventsMaintenanceNeverAnswersDoNotStarveAFreshEventOfAnotherDeviceThatArrivedLater() {
+            UUID[] poisonShifts = {UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID()};
+            UUID freshShift = UUID.randomUUID();
+            Possession possession = open(poisonShifts[0], poisonShifts[1], poisonShifts[2], freshShift);
+            List<UUID> poisonIds = new ArrayList<>();
+            for (UUID poisonShift : poisonShifts) {
+                UUID poisonOrder = UUID.randomUUID();
+                UUID poisonTask = UUID.randomUUID();
+                String poisonDevice = "dev-veteran-" + UUID.randomUUID();
+                when(maintenance.startTask(poisonOrder, poisonTask, poisonShift, TECHNICIAN))
+                        .thenThrow(new MaintenanceUnavailableException("mto-maintenance answered 500 to 'start task'"));
+                DeviceClient veteran = DeviceClient.join(channel, TestTokens.technician(TECHNICIAN), poisonDevice, poisonShift, 0);
+                veteran.awaitWelcome();
+                long sequence = veteran.taskStarted(poisonOrder.toString(), poisonTask.toString());
+                assertThat(veteran.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+                await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                        assertThat(stored(poisonDevice, sequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED));
+                UUID poisonId = stored(poisonDevice, sequence).getId();
+                // Veterano: ya lleva varios intentos sin respuesta.
+                events.markUnanswered(poisonId, "no answer");
+                events.markUnanswered(poisonId, "no answer");
+                poisonIds.add(poisonId);
+            }
+            // El evento sano llega el ultimo y sin un solo intento: su primer paso encontro el circuito abierto.
+            String freshDevice = "dev-fresh-" + UUID.randomUUID();
+            when(maintenance.startTask(orderId, taskId, freshShift, TECHNICIAN))
+                    .thenThrow(MaintenanceUnavailableException.circuitOpen("the circuit is open", null))
+                    .thenReturn(task(taskId, "IN_PROGRESS"));
+            DeviceClient fresh = DeviceClient.join(channel, TestTokens.technician(TECHNICIAN), freshDevice, freshShift, 0);
+            fresh.awaitWelcome();
+            long freshSequence = fresh.taskStarted(orderId.toString(), taskId.toString());
+            assertThat(fresh.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(stored(freshDevice, freshSequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED));
+            assertThat(stored(freshDevice, freshSequence).getSyncAttempts()).isZero();
+            poisonIds.forEach(this::dueNow);
+            dueNow(stored(freshDevice, freshSequence).getId());
+
+            retryService.retryDue();
+
+            assertThat(stored(freshDevice, freshSequence).getSyncStatus()).as("lo nuevo va delante de los veteranos")
+                    .isEqualTo(FieldEventSyncStatus.SYNCED);
+            FieldCommand result = fresh.nextEventResult();
+            assertThat(result.getEventResult().getSequence()).isEqualTo(freshSequence);
+            assertThat(result.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.APPLIED);
+            poisonIds.forEach(id -> events.markRejected(id, "test cleanup"));
             supervisor().closePossession(close(possession, true, "limpieza"));
         }
 
@@ -1554,11 +1622,11 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
             });
             UUID poisonId = stored(deviceId, poison).getId();
             // Los intentos que le quedan menos uno, sin esperar sus horas; el ultimo lo gasta la pasada.
-            while (stored(deviceId, poison).getSyncAttempts() < 28) {
+            while (stored(deviceId, poison).getSyncAttempts() < 29) {
                 assertThat(events.markUnanswered(poisonId, "no answer")).isFalse();
             }
-            events.markFailed(poisonId, "due now", Instant.now().minusSeconds(1));
-            events.markFailed(stored(deviceId, next).getId(), "due now", Instant.now().minusSeconds(1));
+            dueNow(poisonId);
+            dueNow(stored(deviceId, next).getId());
 
             assertThat(retryService.retryDue()).isGreaterThanOrEqualTo(1);
 
@@ -1608,7 +1676,7 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
             await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
                     assertThat(stored(deviceId, sequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED));
             UUID eventId = stored(deviceId, sequence).getId();
-            events.markFailed(eventId, "due now", Instant.now().minusSeconds(1));
+            dueNow(eventId);
 
             int[] resolved = new int[1];
             Thread first = Thread.ofVirtual().start(() -> resolved[0] = retryService.retryDue());

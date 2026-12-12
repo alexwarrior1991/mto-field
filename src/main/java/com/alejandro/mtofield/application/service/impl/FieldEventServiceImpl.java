@@ -218,12 +218,6 @@ class FieldEventServiceImpl implements FieldEventService {
 
     @Override
     @Transactional
-    public void markFailed(UUID eventId, String error, Instant nextAttemptAt) {
-        eventRepository.markFailed(eventId, error, nextAttemptAt);
-    }
-
-    @Override
-    @Transactional
     public void markRejected(UUID eventId, String reason) {
         eventRepository.markRejected(eventId, reason);
     }

@@ -254,7 +254,9 @@ so a lost answer comes back as a 409 `TRN-001` and is **reconciled by reading th
 `mto-maintenance` accepts completing a `PENDING` task (it sets the start itself), so a completion
 that overtakes a start left `FAILED` is applied, and that start, when retried, finds the task
 completed and counts as applied. The retry (`FieldEventSyncRetryServiceImpl`) takes the `FAILED`
-and the `PENDING` events whose `next_attempt_at` has passed, in order of arrival and in batches,
+and the `PENDING` events whose `next_attempt_at` has passed, in batches, the devices whose oldest
+unresolved event has fewer attempts first and each device in its own order (`findDueForSync`: in plain
+order of arrival a head of events never answered spent the two attempts of every pass and starved the rest),
 and **an event `mto-maintenance` does not answer holds its own device, not the others**: the pass skips
 what is left of that device and goes on. It stops altogether only at a general outage: the circuit open
 (`DEFERRED`), or two events in a row without an answer (`UNANSWERED_IN_A_ROW_TO_STOP`). It used to stop
@@ -263,7 +265,9 @@ kept every device from synchronizing. An `ABANDONED` event is resolved for its d
 `REJECTED` one: the later events of the device go through (`mto-maintenance` accepts a completion
 whose start never arrived; holding them for ever would lose the device's whole night for one event),
 and `docs/03-database.md` says how to queue it again by hand. The attempt count, the backoff and the
-terminal state are decided inside one statement (`FieldEventRepository.markUnanswered`), never
+terminal state are decided inside one statement (`FieldEventRepository.markUnanswered`, also what the
+work queue calls for a failure that escapes the synchronizer), and an `EventResult` that cannot be issued
+after the outcome was recorded is a WARN, not another attempt (`MaintenanceEventSynchronizer.answer`), never
 read-then-write. A possession closed while an event waited has nobody to answer: the outcome is
 recorded and the `EventResult` is skipped. `field.event.sync` counts the outcomes.
 
@@ -540,7 +544,7 @@ limit again or trim the realm's claims; it is a reason not to grow them careless
   contract, what is read from its answers, a rejection with its code that leaves the circuit
   closed, an outage that opens it, the service-account token going out without an HTTP request);
   `FieldRepositoryDataJpaTest` (the gapless sequence with two threads and a rollback, the watermark,
-  the partial index, the native updates, the backoff and the `ABANDONED` of `markUnanswered`, the device binding with eight users joining at once, the claims of a task
+  the partial index, the native updates, the backoff and the `ABANDONED` of `markUnanswered`, the order of the retry pass (fewer attempts first), every Java enum against its PostgreSQL type (`pg_enum`), the device binding with eight users joining at once, the claims of a task
   event (its queue or the retry, never both; nothing offered behind an earlier one of its device) and eight retry
   passes at once with the session lock; its possession codes are random because the gRPC tests
   share the database); `SecurityLayerTest` (converter, audience, `CurrentUserService` with the

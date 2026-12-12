@@ -1099,8 +1099,7 @@ class BusinessLayerTest {
         private final FieldEventService events = mock(FieldEventService.class);
         private final FieldCommandService commands = mock(FieldCommandService.class);
         private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
-        private final MaintenanceEventSynchronizer synchronizer = new MaintenanceEventSynchronizer(maintenance, events, commands, MAINTENANCE, CLOCK,
-                new FieldMetrics(meters));
+        private final MaintenanceEventSynchronizer synchronizer = new MaintenanceEventSynchronizer(maintenance, events, commands, new FieldMetrics(meters));
         private final UUID possessionId = UUID.randomUUID();
         private final UUID shiftId = UUID.randomUUID();
         private final UUID orderId = UUID.randomUUID();
@@ -1283,6 +1282,44 @@ class BusinessLayerTest {
             assertThat(meters.find(FieldMetrics.EVENT_SYNC).tag("outcome", "failed").counter()).isNull();
         }
 
+        /**
+         * Que falle el aviso al dispositivo (la base o el pool al emitir el EventResult) no es que falle el
+         * intento: el resultado ya esta apuntado y es el que se devuelve. Si se escapara, el reintento lo
+         * tomaria por otro intento sin respuesta: dos intentos y la espera doblada dos veces por una sola
+         * llamada a mantenimiento, y un evento ya abandonado devuelto como FAILED.
+         */
+        @Test
+        void aNoticeThatCannotBeIssuedIsNotAnotherAttemptAndTheRecordedOutcomeStands() {
+            when(maintenance.startTask(orderId, taskId, shiftId, "campo.tecnico1")).thenThrow(new MaintenanceUnavailableException("no answer"));
+            when(commands.issue(any(), any(), any())).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("pool exhausted"));
+            SessionAdvisoryLock lock = mock(SessionAdvisoryLock.class);
+            when(lock.runIfFree(anyLong(), any())).thenAnswer(invocation -> {
+                invocation.<Runnable>getArgument(1).run();
+                return true;
+            });
+            FieldEventSyncRetryServiceImpl retry = new FieldEventSyncRetryServiceImpl(events, synchronizer, lock);
+            SyncJob job = new SyncJob(eventId, started(16).context(), true);
+            when(events.dueForRetry(anyInt())).thenReturn(List.of(job));
+            when(events.claimForRetry(eventId)).thenReturn(true);
+
+            // El ultimo intento: abandonado, y el aviso del REJECTED definitivo no sale.
+            when(events.markUnanswered(eventId, "no answer")).thenReturn(true);
+            assertThat(synchronizer.process(job)).isEqualTo(FieldEventSynchronizer.Outcome.ABANDONED);
+            // Uno cualquiera, por la pasada del reintento: un intento, contado una vez.
+            when(events.markUnanswered(eventId, "no answer")).thenReturn(false);
+            assertThat(synchronizer.process(started(16))).as("el PENDING_SYNC del primer intento tampoco sale")
+                    .isEqualTo(FieldEventSynchronizer.Outcome.FAILED);
+            assertThat(retry.retryDue()).isZero();
+
+            verify(events, org.mockito.Mockito.times(3)).markUnanswered(eventId, "no answer");
+            verify(events, org.mockito.Mockito.times(3)).markUnanswered(any(), any());
+
+            // Y lo mismo con lo que si salio bien: sincronizado queda, aunque el APPLIED no llegue.
+            org.mockito.Mockito.doReturn(task("IN_PROGRESS")).when(maintenance).startTask(orderId, taskId, shiftId, "campo.tecnico1");
+            assertThat(synchronizer.process(job)).isEqualTo(FieldEventSynchronizer.Outcome.SYNCED);
+            verify(events).markSynced(eventId);
+        }
+
         /** La espera tras un intento sin respuesta se dobla con cada uno, desde el intervalo y hasta el techo; sin techo dicho, 30 min. */
         @Test
         void theWaitAfterAnUnansweredAttemptDoublesFromTheIntervalUpToTheCeiling() {
@@ -1344,7 +1381,7 @@ class BusinessLayerTest {
         private final FieldEventService events = mock(FieldEventService.class);
         private final FieldEventSynchronizer synchronizer = mock(FieldEventSynchronizer.class);
         private final SessionAdvisoryLock lock = mock(SessionAdvisoryLock.class);
-        private final FieldEventSyncRetryServiceImpl retry = new FieldEventSyncRetryServiceImpl(events, synchronizer, MAINTENANCE, CLOCK, lock);
+        private final FieldEventSyncRetryServiceImpl retry = new FieldEventSyncRetryServiceImpl(events, synchronizer, lock);
 
         /** El cerrojo de la base, aqui un candado de la JVM: lo corre quien lo consigue sin esperar. */
         @BeforeEach

@@ -1,7 +1,6 @@
 package com.alejandro.mtofield.infrastructure.persistence.repository;
 
 import com.alejandro.mtofield.infrastructure.persistence.entity.FieldEventRecord;
-import com.alejandro.mtofield.infrastructure.persistence.entity.FieldEventSyncStatus;
 import org.springframework.data.domain.Limit;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
@@ -9,7 +8,6 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
-import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -94,19 +92,6 @@ public interface FieldEventRepository extends JpaRepository<FieldEventRecord, UU
                and sync_status in ('PENDING', 'FAILED')
             """, nativeQuery = true)
     int markSynced(@Param("id") UUID id);
-
-    @Modifying
-    @Query(value = """
-            update field_event
-               set sync_status = 'FAILED',
-                   sync_attempts = sync_attempts + 1,
-                   last_error = :error,
-                   next_attempt_at = :nextAttemptAt,
-                   updated_at = now()
-             where id = :id
-               and sync_status in ('PENDING', 'FAILED')
-            """, nativeQuery = true)
-    int markFailed(@Param("id") UUID id, @Param("error") String error, @Param("nextAttemptAt") Instant nextAttemptAt);
 
     @Modifying
     @Query(value = """
@@ -196,31 +181,41 @@ public interface FieldEventRepository extends JpaRepository<FieldEventRecord, UU
             """, nativeQuery = true)
     int claimForRetry(@Param("id") UUID id, @Param("now") Instant now, @Param("leaseUntil") Instant leaseUntil);
 
-    /** Lo que toca reintentar contra mto-maintenance, en orden de llegada. */
-    default List<FieldEventRecord> findDueForSync(Instant now, Limit limit) {
-        return findDueForSync(List.of(FieldEventSyncStatus.PENDING, FieldEventSyncStatus.FAILED), now, limit);
-    }
-
     /**
-     * Los vencidos, salvo los de un dispositivo que tiene delante (una secuencia menor) otro evento
-     * sin resolver que aun no ha vencido: lo tiene en vuelo su cola de trabajo, o espera su
-     * siguiente intento, y adelantarlo seria contar el fin de una tarea antes que su inicio.
-     * Los estados van como parametro: un literal de enumerado en JPQL se traduce a un tipo que no existe.
+     * Lo que toca reintentar contra mto-maintenance: los vencidos, salvo los de un dispositivo que
+     * tiene delante (una secuencia menor) otro evento sin resolver que aun no ha vencido: lo tiene en
+     * vuelo su cola de trabajo, o espera su siguiente intento, y adelantarlo seria contar el fin de
+     * una tarea antes que su inicio.
+     *
+     * <p><strong>Primero los dispositivos cuya cabecera lleva menos intentos</strong>, y dentro de
+     * cada tramo, por orden de llegada. La cabecera de un dispositivo es su evento sin resolver mas
+     * antiguo (el de menor secuencia), que por la condicion de arriba esta vencido y sale en esta
+     * misma lista. La pasada se deja a los dos eventos seguidos sin respuesta: por orden de llegada a
+     * secas, una cabeza de eventos que mantenimiento nunca contesta (los que vencen a la vez con el
+     * techo de la espera) gastaba esos dos intentos en cada pasada y los eventos sanos de otros
+     * dispositivos, llegados despues, no se alcanzaban nunca. Asi lo nuevo va delante de los
+     * veteranos de la espera, y cada intento sin respuesta manda a su dispositivo mas atras: nadie
+     * espera detras de otro para siempre. Todos los eventos de un dispositivo comparten la clave (es
+     * la de su cabecera), asi que su orden entre si no cambia; entre dispositivos el orden no importa.</p>
      */
-    @Query("""
-            select e
-              from FieldEventRecord e
-             where e.syncStatus in :statuses
-               and e.nextAttemptAt <= :now
+    @Query(value = """
+            select e.*
+              from field_event e
+              join lateral (select head.sync_attempts
+                              from field_event head
+                             where head.device_id = e.device_id
+                               and head.sync_status in ('PENDING', 'FAILED')
+                             order by head.sequence
+                             limit 1) head on true
+             where e.sync_status in ('PENDING', 'FAILED')
+               and e.next_attempt_at <= :now
                and not exists (select 1
-                                 from FieldEventRecord earlier
-                                where earlier.deviceId = e.deviceId
+                                 from field_event earlier
+                                where earlier.device_id = e.device_id
                                   and earlier.sequence < e.sequence
-                                  and earlier.syncStatus in :statuses
-                                  and earlier.nextAttemptAt > :now)
-             order by e.receivedAt asc
-            """)
-    List<FieldEventRecord> findDueForSync(@Param("statuses") Collection<FieldEventSyncStatus> statuses,
-                                          @Param("now") Instant now,
-                                          Limit limit);
+                                  and earlier.sync_status in ('PENDING', 'FAILED')
+                                  and earlier.next_attempt_at > :now)
+             order by head.sync_attempts asc, e.received_at asc, e.sequence asc
+            """, nativeQuery = true)
+    List<FieldEventRecord> findDueForSync(@Param("now") Instant now, Limit limit);
 }

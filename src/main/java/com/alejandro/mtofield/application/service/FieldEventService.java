@@ -43,8 +43,6 @@ public interface FieldEventService {
 
     void markSynced(UUID eventId);
 
-    void markFailed(UUID eventId, String error, Instant nextAttemptAt);
-
     void markRejected(UUID eventId, String reason);
 
     /**
@@ -75,8 +73,9 @@ public interface FieldEventService {
 
     /**
      * Los eventos de tarea que toca reintentar contra mto-maintenance (FAILED, o PENDING con su
-     * siguiente intento vencido), en orden de llegada y con su contexto reconstruido del payload. No
-     * salen los de un dispositivo que tiene delante otro evento sin resolver y sin vencer.
+     * siguiente intento vencido), con su contexto reconstruido del payload. No
+     * salen los de un dispositivo que tiene delante otro evento sin resolver y sin vencer. Primero los
+     * dispositivos cuyo evento mas antiguo lleva menos intentos; los de un mismo dispositivo, en su orden.
      */
     List<SyncJob> dueForRetry(int limit);
 }

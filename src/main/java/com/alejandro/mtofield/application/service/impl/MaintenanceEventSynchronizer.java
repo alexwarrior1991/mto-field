@@ -12,7 +12,6 @@ import com.alejandro.mtofield.application.service.FieldEventService;
 import com.alejandro.mtofield.application.service.FieldEventSynchronizer;
 import com.alejandro.mtofield.application.service.MaintenanceClient;
 import com.alejandro.mtofield.configuration.AuditActorResolver;
-import com.alejandro.mtofield.configuration.maintenance.MaintenanceProperties;
 import com.alejandro.mtofield.configuration.metrics.FieldMetrics;
 import com.alejandro.mtofield.domain.model.TaskSnapshot;
 import com.alejandro.mtofield.grpc.v1.DefectSeverity;
@@ -25,7 +24,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
-import java.time.Clock;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -60,17 +58,13 @@ class MaintenanceEventSynchronizer implements FieldEventSynchronizer {
     private final MaintenanceClient maintenance;
     private final FieldEventService events;
     private final FieldCommandService commands;
-    private final MaintenanceProperties properties;
-    private final Clock clock;
     private final FieldMetrics metrics;
 
     MaintenanceEventSynchronizer(MaintenanceClient maintenance, FieldEventService events, FieldCommandService commands,
-                                 MaintenanceProperties properties, Clock clock, FieldMetrics metrics) {
+                                 FieldMetrics metrics) {
         this.maintenance = maintenance;
         this.events = events;
         this.commands = commands;
-        this.properties = properties;
-        this.clock = clock;
         this.metrics = metrics;
     }
 
@@ -211,7 +205,15 @@ class MaintenanceEventSynchronizer implements FieldEventSynchronizer {
         return Outcome.FAILED;
     }
 
-    /** La posesion puede haberse cerrado mientras el evento esperaba: entonces no hay a quien contestar, y el evento queda como quedo. */
+    /**
+     * El aviso al dispositivo, despues de apuntar como quedo el evento. La posesion puede haberse
+     * cerrado mientras el evento esperaba: entonces no hay a quien contestar. Y un aviso que falla por
+     * otra cosa (la base, el pool) <strong>no es un intento fallido</strong>: el resultado ya esta
+     * apuntado y es el que se devuelve. Si esto lanzara, quien llama lo tomaria por un intento sin
+     * respuesta y lo contaria otra vez (dos intentos y la espera doblada dos veces por una sola
+     * llamada a mantenimiento, o un evento ya ABANDONED devuelto como FAILED). El dispositivo que se
+     * quedo sin aviso lo recibe al reenviar el evento, que se contesta con lo apuntado.
+     */
     private void answer(EventContext context, EventResult.Outcome outcome, String reason) {
         try {
             commands.issue(context.possessionId(), CommandDraft.eventResult(context.shiftId(), context.sequence(), outcome, reason),
@@ -219,6 +221,9 @@ class MaintenanceEventSynchronizer implements FieldEventSynchronizer {
         } catch (BusinessException noLongerOpen) {
             LOGGER.info("No EventResult for event {}/{}: possession {} is no longer open ({})", context.deviceId(), context.sequence(),
                     context.possessionId(), noLongerOpen.getReason());
+        } catch (RuntimeException unnotified) {
+            LOGGER.warn("Event {}/{} is recorded as {} but its EventResult could not be issued: {}", context.deviceId(), context.sequence(),
+                    outcome, unnotified.toString());
         }
     }
 

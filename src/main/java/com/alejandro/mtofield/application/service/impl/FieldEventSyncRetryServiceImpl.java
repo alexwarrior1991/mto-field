@@ -4,20 +4,19 @@ import com.alejandro.mtofield.application.dto.SyncJob;
 import com.alejandro.mtofield.application.service.FieldEventService;
 import com.alejandro.mtofield.application.service.FieldEventSyncRetryService;
 import com.alejandro.mtofield.application.service.FieldEventSynchronizer;
-import com.alejandro.mtofield.configuration.maintenance.MaintenanceProperties;
 import com.alejandro.mtofield.infrastructure.persistence.repository.SessionAdvisoryLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
-import java.time.Clock;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 /**
- * Una pasada del reintento: los eventos de tarea vencidos, en orden de llegada y por lotes, por el
- * mismo sincronizador que la cola de trabajo.
+ * Una pasada del reintento: los eventos de tarea vencidos, por lotes, por el mismo sincronizador que
+ * la cola de trabajo. Van primero los dispositivos cuyo evento mas antiguo lleva menos intentos
+ * ({@code findDueForSync}), y los de cada dispositivo en su orden.
  *
  * <p><strong>Un evento que mantenimiento no contesta retiene a su dispositivo, no a los demas.</strong>
  * Lo que queda de ese dispositivo en la pasada se salta (el orden entre el inicio y el fin de una
@@ -26,7 +25,10 @@ import java.util.Set;
  * evento que mantenimiento no supiera contestar dejaba sin sincronizar a todos los equipos de la
  * noche. La pasada entera solo se para ante una caida general: el circuito abierto (ni se le
  * pregunta, y el evento no gasta un intento) o dos eventos seguidos sin respuesta, que es lo mas
- * que se le insiste a un mantenimiento que no contesta.</p>
+ * que se le insiste a un mantenimiento que no contesta. Como lo nuevo va delante de lo que ya
+ * lleva intentos, esos dos son de lo mas fresco que habia: una cabeza de eventos veteranos que
+ * mantenimiento nunca contesta no gasta los dos intentos de cada pasada antes de que se alcance a
+ * los eventos sanos de otros dispositivos.</p>
  *
  * <p>Un evento sin respuesta vuelve a vencer a una espera que se dobla con cada intento, hasta un
  * techo, y al agotar {@code sync-retry.max-attempts} queda ABANDONED. Abandonado esta resuelto, como
@@ -59,16 +61,11 @@ class FieldEventSyncRetryServiceImpl implements FieldEventSyncRetryService {
 
     private final FieldEventService events;
     private final FieldEventSynchronizer synchronizer;
-    private final MaintenanceProperties properties;
-    private final Clock clock;
     private final SessionAdvisoryLock lock;
 
-    FieldEventSyncRetryServiceImpl(FieldEventService events, FieldEventSynchronizer synchronizer, MaintenanceProperties properties, Clock clock,
-                                   SessionAdvisoryLock lock) {
+    FieldEventSyncRetryServiceImpl(FieldEventService events, FieldEventSynchronizer synchronizer, SessionAdvisoryLock lock) {
         this.events = events;
         this.synchronizer = synchronizer;
-        this.properties = properties;
-        this.clock = clock;
         this.lock = lock;
     }
 
@@ -133,8 +130,9 @@ class FieldEventSyncRetryServiceImpl implements FieldEventSyncRetryService {
     }
 
     /**
-     * El sincronizador no lanza; lo que aun asi se escape (la base al apuntar el resultado) cuenta como
-     * un intento sin respuesta de ese evento, con su espera creciente y su tope, como cualquier otro.
+     * El sincronizador apunta el resultado y no lanza por no poder avisar al dispositivo; lo que aun asi
+     * se escape es que el resultado no se pudo apuntar (la base caida) o un fallo que nadie esperaba:
+     * cuenta como un intento sin respuesta de ese evento, con su espera creciente y su tope, una vez.
      */
     private FieldEventSynchronizer.Outcome process(SyncJob job) {
         try {
