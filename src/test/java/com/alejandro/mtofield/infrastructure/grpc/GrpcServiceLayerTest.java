@@ -33,6 +33,7 @@ import com.alejandro.mtofield.grpc.v1.TeamMessage;
 import com.alejandro.mtofield.grpc.v1.SyncResult;
 import com.alejandro.mtofield.grpc.v1.WatchPossessionBoardRequest;
 import com.alejandro.mtofield.infrastructure.grpc.advice.FieldGrpcExceptionAdvice;
+import com.alejandro.mtofield.infrastructure.grpc.advice.FieldGrpcExceptionAdvice;
 import com.alejandro.mtofield.infrastructure.grpc.stream.CatchUpProbe;
 import com.alejandro.mtofield.infrastructure.grpc.stream.DeviceStream;
 import com.alejandro.mtofield.infrastructure.grpc.stream.SyncSessions;
@@ -1529,6 +1530,25 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
             StatusRuntimeException down = errorOf(() -> open(unreachable));
             assertThat(down.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
             assertThat(GrpcErrors.reasonOf(down)).isEqualTo(MaintenanceUnavailableException.REASON);
+        }
+
+        /**
+         * Sin conexion con la base (el pool agotado pasado su connection-timeout, o la base caida) una unaria
+         * es UNAVAILABLE, que el cliente reintenta, y no el UNKNOWN de un fallo sin traducir. El doble de
+         * mantenimiento es solo por donde entra aqui la excepcion que lanzaria el gestor de transacciones.
+         */
+        @Test
+        void aCallThatGetsNoDatabaseConnectionIsUnavailableAndNotUnknown() {
+            UUID shift = UUID.randomUUID();
+            when(maintenance.findShift(shift)).thenThrow(new org.springframework.transaction.CannotCreateTransactionException(
+                    "Could not open JPA EntityManager for transaction",
+                    new java.sql.SQLTransientConnectionException("HikariPool-1 - Connection is not available, request timed out after 10000ms")));
+
+            StatusRuntimeException noConnection = errorOf(() -> open(shift));
+
+            assertThat(noConnection.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+            assertThat(GrpcErrors.reasonOf(noConnection)).isEqualTo(FieldGrpcExceptionAdvice.REASON_DATABASE_UNAVAILABLE);
+            assertThat(noConnection.getStatus().getDescription()).as("el detalle del pool no viaja").doesNotContain("Hikari");
         }
     }
 

@@ -48,6 +48,9 @@ The ones without a default in the `prod` profile come first:
 | `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_AUDIENCE` | `mto-field-api` |
 | `KEYCLOAK_TOKEN_URI` | Token endpoint of the realm, for the service account |
 | `KEYCLOAK_SERVICE_CLIENT_ID`, `KEYCLOAK_SERVICE_CLIENT_SECRET` | Service account `mto-field-svc` used to call `mto-maintenance` (`maintenance-read` and `maintenance-write`, granted by `apply-partials.sh`) |
+| `KEYCLOAK_TOKEN_CONNECT_TIMEOUT`, `KEYCLOAK_TOKEN_READ_TIMEOUT` | Timeouts of the token request of the service account (`2s`, `5s`); Spring Security's default client has none |
+| `KEYCLOAK_JWK_SET_CONNECT_TIMEOUT`, `KEYCLOAK_JWK_SET_READ_TIMEOUT` | Timeouts of the download of the JWK Set the JWTs are validated with (`2s`, `3s`; the default is 30 s + 30 s) |
+| `DATABASE_POOL_CONNECTION_TIMEOUT` | How long a call waits for a connection of the pool, in ms (`10000`; Hikari's default is 30 s). Past it a unary call is `UNAVAILABLE` (`DATABASE_UNAVAILABLE`) |
 | `MTO_MAINTENANCE_URL` | Base URL of `mto-maintenance` (`http://localhost:8083` from the IDE) |
 | `SERVER_PORT`, `SPRING_GRPC_SERVER_PORT` | HTTP (Actuator) and gRPC ports inside the process: `8087` / `9094` in `dev`, `8080` / `9090` in the image |
 | `APP_PORT`, `APP_GRPC_PORT` | Host ports published by `compose.yaml` here (`8087` / `9094`) |

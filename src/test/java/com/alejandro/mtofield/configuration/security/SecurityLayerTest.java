@@ -11,10 +11,18 @@ import org.springframework.security.core.authority.AuthorityUtils;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
+import org.springframework.boot.security.oauth2.server.resource.autoconfigure.OAuth2ResourceServerProperties;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.JwtException;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,6 +31,7 @@ import java.util.stream.Collectors;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -247,6 +256,37 @@ class SecurityLayerTest {
         String limit = environment.getProperty("spring.grpc.server.inbound.metadata.max-size");
         assertTrue(limit != null && !limit.isBlank(), "spring.grpc.server.inbound.metadata.max-size is missing from application.yaml");
         return org.springframework.util.unit.DataSize.parse(limit);
+    }
+
+    /**
+     * Un Keycloak que acepta la conexion y no sirve el JWK Set: el decodificador por defecto esperaba 30 s de
+     * lectura antes de rechazar la llamada. Con {@code app.keycloak.http.jwk-set-read-timeout} el token se
+     * rechaza dentro de ese plazo.
+     */
+    @Test
+    void aJwkSetThatNeverAnswersRejectsTheTokenWithinItsTimeoutInsteadOfWaitingThirtySeconds() throws Exception {
+        try (ServerSocket mute = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            OAuth2ResourceServerProperties resourceServer = new OAuth2ResourceServerProperties();
+            resourceServer.getJwt().setIssuerUri("http://127.0.0.1:" + mute.getLocalPort() + "/realms/mto");
+            Duration timeout = Duration.ofMillis(300);
+            JwtDecoder decoder = new SecurityConfiguration(properties(false, null))
+                    .jwtDecoder(resourceServer, new KeycloakHttpProperties(timeout, timeout, timeout, timeout));
+            Base64.Encoder base64 = Base64.getUrlEncoder().withoutPadding();
+            String token = base64.encodeToString("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"key-1\"}".getBytes(StandardCharsets.UTF_8))
+                    + "." + base64.encodeToString("{\"sub\":\"subject-1\",\"exp\":4102444800}".getBytes(StandardCharsets.UTF_8))
+                    + "." + base64.encodeToString(new byte[256]);
+
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> assertThrows(JwtException.class, () -> decoder.decode(token)),
+                    "The JWK Set download still waits with the default timeouts");
+        }
+    }
+
+    @Test
+    void aKeycloakTimeoutThatIsNoneStopsTheStartup() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new KeycloakHttpProperties(Duration.ofSeconds(2), Duration.ZERO, Duration.ofSeconds(2), Duration.ofSeconds(3)));
+        assertThrows(IllegalArgumentException.class,
+                () -> new KeycloakHttpProperties(Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(2), null));
     }
 
     private static SecurityProperties properties(boolean audienceValidationEnabled, String requiredAudience) {

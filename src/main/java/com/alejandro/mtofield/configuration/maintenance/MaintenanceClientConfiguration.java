@@ -1,5 +1,7 @@
 package com.alejandro.mtofield.configuration.maintenance;
 
+import com.alejandro.mtofield.configuration.security.KeycloakHttpClients;
+import com.alejandro.mtofield.configuration.security.KeycloakHttpProperties;
 import com.alejandro.mtofield.infrastructure.maintenance.RestClientMaintenanceClient;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.github.resilience4j.timelimiter.TimeLimiterConfig;
@@ -32,9 +34,13 @@ import org.springframework.web.client.RestClient;
  * trabajo de un dispositivo o del reintento programado. Sin registro de cliente configurado, las
  * llamadas salen sin token y mantenimiento las rechaza con 401: el evento queda FAILED con ese
  * motivo, que es lo que se quiere ver.</p>
+ *
+ * <p>La peticion del token lleva plazo ({@link KeycloakHttpClients#clientCredentialsProvider}): la de
+ * por defecto de Spring Security no tiene ninguno, y con un Keycloak que acepta la conexion y no
+ * contesta la llamada solo la cortaba el plazo del circuito, que deja atras el hilo colgado.</p>
  */
 @Configuration
-@EnableConfigurationProperties(MaintenanceProperties.class)
+@EnableConfigurationProperties({MaintenanceProperties.class, KeycloakHttpProperties.class})
 public class MaintenanceClientConfiguration {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(MaintenanceClientConfiguration.class);
@@ -47,13 +53,14 @@ public class MaintenanceClientConfiguration {
     @Bean
     @ConditionalOnProperty(prefix = "app.maintenance", name = "enabled", havingValue = "true", matchIfMissing = true)
     public RestClient maintenanceRestClient(RestClient.Builder builder, MaintenanceProperties properties,
+                                            KeycloakHttpProperties httpProperties,
                                             ObjectProvider<ClientRegistrationRepository> clientRegistrations,
                                             ObjectProvider<OAuth2AuthorizedClientService> authorizedClients) {
         RestClient.Builder maintenanceBuilder = builder.clone().baseUrl(properties.baseUrl());
         ClientRegistrationRepository registrations = clientRegistrations.getIfAvailable();
         OAuth2AuthorizedClientService clients = authorizedClients.getIfAvailable();
         OAuth2AuthorizedClientManager manager = registrations == null || clients == null ? null
-                : new AuthorizedClientServiceOAuth2AuthorizedClientManager(registrations, clients);
+                : authorizedClientManager(registrations, clients, httpProperties);
         if (manager == null) {
             LOGGER.warn("No OAuth2 client registration is configured: calls to mto-maintenance will go out without a bearer token");
         } else {
@@ -69,6 +76,15 @@ public class MaintenanceClientConfiguration {
             });
         }
         return maintenanceBuilder.build();
+    }
+
+    private static OAuth2AuthorizedClientManager authorizedClientManager(ClientRegistrationRepository registrations,
+                                                                         OAuth2AuthorizedClientService clients,
+                                                                         KeycloakHttpProperties httpProperties) {
+        AuthorizedClientServiceOAuth2AuthorizedClientManager manager =
+                new AuthorizedClientServiceOAuth2AuthorizedClientManager(registrations, clients);
+        manager.setAuthorizedClientProvider(KeycloakHttpClients.clientCredentialsProvider(httpProperties));
+        return manager;
     }
 
     /**

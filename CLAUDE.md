@@ -160,7 +160,12 @@ The same three layers as `mto-maintenance` under `com.alejandro.mtofield`:
   test decoder reuses), `GrpcSecurityConfiguration` (the `@GlobalServerInterceptor`
   `AuthenticationProcessInterceptor`: health and reflection `permitAll`, everything else
   authenticated with the same decoder and converter), `KeycloakJwtAuthenticationConverter`,
-  `JwtAudienceValidator`, `SecurityProperties`, `SecurityRoles` (`FIELD_TEAM`, `FIELD_SUPERVISE`,
+  `JwtAudienceValidator`, `KeycloakHttpProperties` (`app.keycloak.http.*`) and `KeycloakHttpClients`
+  (the token request of the service account, 2 s / 5 s, and the JWK Set download, 2 s / 3 s, with their
+  timeouts: the classes of `mto-resources`; a hand-built
+  `AuthorizedClientServiceOAuth2AuthorizedClientManager` takes its provider from
+  `KeycloakHttpClients.clientCredentialsProvider`, because Spring Security's default token client has no
+  timeout at all), `SecurityProperties`, `SecurityRoles` (`FIELD_TEAM`, `FIELD_SUPERVISE`,
   `FIELD_WATCH`, `OPS_METRICS`, `OPS_WRITE`), `CurrentUserService` (also `getTokenExpiresAt()`, for the stream
   that captures it at open, and `getGroups(claim)`, the groups of the token without their path).
 - `configuration/grpc` — `GrpcServerConfiguration`: the `GrpcServerExecutorProvider` (a virtual
@@ -182,7 +187,10 @@ The same three layers as `mto-maintenance` under `com.alejandro.mtofield`:
   401/403/408/429 is a `MaintenanceRejectedException` (with mto-maintenance's `errorCode`); anything
   else (network, timeout, 5xx, open circuit, the service account refused) is a
   `MaintenanceUnavailableException`. The advice maps them to `FAILED_PRECONDITION` (metadata
-  `maintenance_status`, `maintenance_error_code`) and `UNAVAILABLE`.
+  `maintenance_status`, `maintenance_error_code`) and `UNAVAILABLE`. A call that gets no database
+  connection (`spring.datasource.hikari.connection-timeout`, `DATABASE_POOL_CONNECTION_TIMEOUT`, 10 s) is
+  `UNAVAILABLE DATABASE_UNAVAILABLE` too, not `UNKNOWN`. No global `lock_timeout`
+  (`docs/01-architecture.md`, *Deadlines of what this service waits for*).
 - `configuration/replicas` — `ReplicasConfiguration` (the `ReplicaId`: `app.field.replicas.id` or
   the host with a random suffix; the `NoOpReplicaBus` with `app.rabbitmq.enabled=false`) and
   `ReplicasRabbitConfiguration` (with the bus on: the durable fanout exchange
