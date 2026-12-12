@@ -29,6 +29,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -51,15 +52,21 @@ class PossessionServiceImpl implements PossessionService {
     private final ApplicationEventPublisher events;
     private final DomainEventPublisher domainEvents;
     private final Clock clock;
+    private final TransactionOperations transactions;
 
     /**
      * Los turnos se leen de mto-maintenance (o del cliente apagado) y se validan con las reglas
-     * del dominio. Que un turno no este ya en otra posesion abierta lo garantiza el indice parcial
-     * {@code uq_possession_shift_open}: la comprobacion previa solo da un mensaje mejor, y el
-     * {@code flush} dentro del metodo es lo que convierte la violacion en la excepcion de negocio.
+     * del dominio <strong>antes de abrir la transaccion</strong>: una llamada HTTP con ella abierta
+     * tenia cogida una conexion del pool mientras mantenimiento tardaba (hasta su plazo por turno), y
+     * unas pocas aperturas a la vez contra un mantenimiento lento dejaban sin conexiones a los streams.
+     * Lo leido es una foto, como lo era dentro de la transaccion: nada de lo que se escribe despues
+     * depende de que el turno no cambie entre medias.
+     *
+     * <p>Que un turno no este ya en otra posesion abierta lo garantiza el indice parcial
+     * {@code uq_possession_shift_open}, dentro de la transaccion: la comprobacion previa solo da un
+     * mensaje mejor, y el {@code flush} es lo que convierte la violacion en la excepcion de negocio.</p>
      */
     @Override
-    @Transactional
     public PossessionView open(List<UUID> shiftIds, Instant endsAt, String openedBy) {
         if (shiftIds == null || shiftIds.isEmpty()) {
             throw new InvalidPossessionRequestException("A possession needs at least one shift");
@@ -81,6 +88,13 @@ class PossessionServiceImpl implements PossessionService {
             if (snapshot.teamCode() == null || snapshot.teamCode().isBlank()) {
                 throw new InvalidPossessionRequestException("Shift " + snapshot.id() + " has no team");
             }
+        }
+        return transactions.execute(status -> store(snapshots, shiftDate, effectiveEndsAt, openedBy));
+    }
+
+    /** Lo que se escribe al abrir, en una transaccion: la posesion con sus turnos y su evento en el outbox. */
+    private PossessionView store(List<ShiftSnapshot> snapshots, LocalDate shiftDate, Instant endsAt, String openedBy) {
+        for (ShiftSnapshot snapshot : snapshots) {
             if (shifts.existsByShiftIdAndOpenTrue(snapshot.id())) {
                 throw new ShiftAlreadyInOpenPossessionException(snapshot.id());
             }
@@ -89,7 +103,7 @@ class PossessionServiceImpl implements PossessionService {
                 .code(codes.nextPossessionCode())
                 .status(PossessionStatus.OPEN)
                 .shiftDate(shiftDate)
-                .endsAt(effectiveEndsAt)
+                .endsAt(endsAt)
                 .openedAt(clock.instant())
                 .openedBy(openedBy)
                 .build();
@@ -109,11 +123,11 @@ class PossessionServiceImpl implements PossessionService {
             possession = possessions.saveAndFlush(possession);
         } catch (DataIntegrityViolationException violation) {
             // Dos responsables abriendo a la vez con un turno en comun: el indice parcial decide.
-            throw new ShiftAlreadyInOpenPossessionException(shiftIds.getFirst());
+            throw new ShiftAlreadyInOpenPossessionException(snapshots.getFirst().id());
         }
         Possession opened = possession;
         MessagingCorrelation.with(opened.getCode(), () -> domainEvents.publish(FieldEvents.possessionOpened(opened)));
-        LOGGER.info("Possession {} opened by {} with {} shift(s), ends at {}", possession.getCode(), openedBy, snapshots.size(), effectiveEndsAt);
+        LOGGER.info("Possession {} opened by {} with {} shift(s), ends at {}", possession.getCode(), openedBy, snapshots.size(), endsAt);
         return toView(possession);
     }
 
@@ -186,28 +200,36 @@ class PossessionServiceImpl implements PossessionService {
     }
 
     /**
-     * La llamada a mto-maintenance va dentro de la transaccion, que solo escribe la fila del turno: es
-     * una por Join rechazado, nunca por mensaje. Que mantenimiento no conteste no rechaza nada mas de lo
-     * que ya se rechazaba: se queda la dotacion que habia.
+     * Tres pasos, y la llamada a mto-maintenance en medio, sin transaccion ni conexion cogida: se lee
+     * el turno abierto, se pregunta a mantenimiento y, en otra transaccion, se vuelve a leer el turno
+     * (si la posesion se cerro mientras tanto ya no hay a que unirse) y se le escribe la dotacion.
+     * Es una llamada por Join rechazado, nunca por mensaje. Que mantenimiento no conteste no rechaza
+     * nada mas de lo que ya se rechazaba: se queda la dotacion que habia.
      */
     @Override
-    @Transactional
     public Optional<ShiftMembership> refreshCrew(UUID shiftId) {
-        Optional<PossessionShift> open = shifts.findOpenShift(shiftId, PossessionStatus.OPEN);
-        if (open.isEmpty() || !maintenance.isEnabled()) {
-            return open.map(PossessionServiceImpl::membership);
+        Optional<ShiftMembership> copied = transactions.execute(status ->
+                shifts.findOpenShift(shiftId, PossessionStatus.OPEN).map(PossessionServiceImpl::membership));
+        if (copied.isEmpty() || !maintenance.isEnabled()) {
+            return copied;
         }
-        PossessionShift shift = open.get();
+        Optional<ShiftSnapshot> reread;
         try {
-            maintenance.findShift(shiftId).ifPresent(snapshot -> {
-                shift.takeCrewOf(snapshot.crewUsernames(), snapshot.vehicleIds(), snapshot.trackIds(), snapshot.executionPackageId());
-                LOGGER.info("Shift {} reread from mto-maintenance: crew {}, vehicles {}", shift.getShiftCode(), shift.getCrewUsernames(),
-                        shift.getVehicleIds());
-            });
+            reread = maintenance.findShift(shiftId);
         } catch (BusinessException unanswered) {
             LOGGER.warn("Shift {} could not be reread from mto-maintenance; its crew stays as copied: {}", shiftId, unanswered.getMessage());
+            return copied;
         }
-        return Optional.of(membership(shifts.save(shift)));
+        if (reread.isEmpty()) {
+            return copied;
+        }
+        ShiftSnapshot snapshot = reread.get();
+        return transactions.execute(status -> shifts.findOpenShift(shiftId, PossessionStatus.OPEN).map(shift -> {
+            shift.takeCrewOf(snapshot.crewUsernames(), snapshot.vehicleIds(), snapshot.trackIds(), snapshot.executionPackageId());
+            LOGGER.info("Shift {} reread from mto-maintenance: crew {}, vehicles {}", shift.getShiftCode(), shift.getCrewUsernames(),
+                    shift.getVehicleIds());
+            return membership(shifts.save(shift));
+        }));
     }
 
     private static ShiftMembership membership(PossessionShift shift) {

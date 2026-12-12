@@ -4,7 +4,6 @@ import com.alejandro.mtofield.application.dto.SyncJob;
 import com.alejandro.mtofield.application.service.FieldEventService;
 import com.alejandro.mtofield.application.service.FieldEventSynchronizer;
 import com.alejandro.mtofield.configuration.grpc.FieldProperties;
-import com.alejandro.mtofield.configuration.maintenance.MaintenanceProperties;
 import com.alejandro.mtofield.configuration.metrics.FieldMetrics;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -12,7 +11,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,26 +38,22 @@ public class DeviceWorkQueues {
 
     private final FieldEventSynchronizer synchronizer;
     private final FieldEventService events;
-    private final Clock clock;
     private final int capacity;
     private final Duration idleTimeout;
-    private final Duration retryDelay;
     private final Map<String, Worker> workers = new ConcurrentHashMap<>();
 
     @Autowired
     public DeviceWorkQueues(FieldEventSynchronizer synchronizer, FieldEventService events, FieldProperties properties,
-                            MaintenanceProperties maintenance, Clock clock, FieldMetrics metrics) {
-        this(synchronizer, events, properties.workQueueCapacity(), properties.workQueueIdleTimeout(), maintenance.syncRetry().interval(), clock, metrics);
+                            FieldMetrics metrics) {
+        this(synchronizer, events, properties.workQueueCapacity(), properties.workQueueIdleTimeout(), metrics);
     }
 
-    DeviceWorkQueues(FieldEventSynchronizer synchronizer, FieldEventService events, int capacity, Duration idleTimeout, Duration retryDelay,
-                     Clock clock, FieldMetrics metrics) {
+    DeviceWorkQueues(FieldEventSynchronizer synchronizer, FieldEventService events, int capacity, Duration idleTimeout,
+                     FieldMetrics metrics) {
         this.synchronizer = synchronizer;
         this.events = events;
         this.capacity = capacity;
         this.idleTimeout = idleTimeout;
-        this.retryDelay = retryDelay;
-        this.clock = clock;
         metrics.gauge(FieldMetrics.WORK_QUEUE_DEPTH, "Task events waiting to be synchronized, over every device",
                 () -> workers.values().stream().mapToInt(worker -> worker.queue.size()).sum());
     }
@@ -97,7 +91,8 @@ public class DeviceWorkQueues {
 
     /**
      * El sincronizador decide como queda el evento y lo apunta el mismo; lo que se escapa de ahi
-     * (la base caida al apuntarlo) se intenta dejar como FAILED para que el reintento lo recoja.
+     * (la base caida al apuntarlo) cuenta como un intento sin respuesta, con la misma espera creciente
+     * y el mismo tope que cualquier otro ({@code markUnanswered}), para que el reintento lo recoja.
      *
      * <p>Antes se queda el evento en la base: si la cola iba con retraso (un backlog subido de
      * golpe, mantenimiento lento) y el reintento programado, de esta replica o de otra, ya se lo
@@ -114,7 +109,7 @@ public class DeviceWorkQueues {
         } catch (RuntimeException failure) {
             LOGGER.warn("Synchronization of event {} of device {} failed: {}", job.eventId(), job.context().deviceId(), failure.toString());
             try {
-                events.markFailed(job.eventId(), failure.toString(), clock.instant().plus(retryDelay));
+                events.markUnanswered(job.eventId(), failure.toString());
             } catch (RuntimeException unrecorded) {
                 LOGGER.error("Could not record the failure of event {}", job.eventId(), unrecorded);
             }

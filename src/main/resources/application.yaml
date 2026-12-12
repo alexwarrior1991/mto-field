@@ -17,6 +17,14 @@ spring:
     scheduling:
       pool:
         size: ${SPRING_TASK_SCHEDULING_POOL_SIZE:4}
+  # El pool de conexiones. connection-timeout: lo que una llamada espera una conexion libre. El valor
+  # por defecto de Hikari son 30 s; con 10 s un pool agotado se contesta (UNAVAILABLE DATABASE_UNAVAILABLE
+  # en una unaria, el stream cerrado con UNAVAILABLE EVENT_NOT_APPLIED y reanudado) antes de que el
+  # cliente se canse de esperar. La misma variable y el mismo valor que los hermanos; el tamano del
+  # pool es el de Hikari por defecto (10).
+  datasource:
+    hikari:
+      connection-timeout: ${DATABASE_POOL_CONNECTION_TIMEOUT:10000}
   security:
     oauth2:
       resourceserver:
@@ -148,6 +156,16 @@ info:
     version: ${APP_VERSION:0.0.1-SNAPSHOT}
 
 app:
+  keycloak:
+    # Los plazos de las dos llamadas a Keycloak que hace Spring Security por su cuenta. El endpoint de
+    # token de la cuenta de servicio no tenia ninguno (un Keycloak que acepta y no contesta colgaba a
+    # quien llamaba a mto-maintenance hasta el plazo del circuito); el JWK Set con el que se validan los
+    # JWT tenia 30 s + 30 s.
+    http:
+      token-connect-timeout: ${KEYCLOAK_TOKEN_CONNECT_TIMEOUT:2s}
+      token-read-timeout: ${KEYCLOAK_TOKEN_READ_TIMEOUT:5s}
+      jwk-set-connect-timeout: ${KEYCLOAK_JWK_SET_CONNECT_TIMEOUT:2s}
+      jwk-set-read-timeout: ${KEYCLOAK_JWK_SET_READ_TIMEOUT:3s}
   security:
     client-id: ${KEYCLOAK_CLIENT_ID:mto-field-api}
     principal-claim: preferred_username
@@ -264,4 +282,10 @@ app:
       timeout: ${APP_MAINTENANCE_CB_TIMEOUT:10s}
     sync-retry:
       enabled: ${APP_MAINTENANCE_SYNC_RETRY_ENABLED:true}
+      # Cada cuanto corre una pasada, y lo que espera un evento tras su primer intento sin respuesta.
       interval: ${APP_MAINTENANCE_SYNC_RETRY_INTERVAL:PT1M}
+      # La espera de un evento se dobla con cada intento sin respuesta, hasta este techo.
+      max-interval: ${APP_MAINTENANCE_SYNC_RETRY_MAX_INTERVAL:PT30M}
+      # Intentos sin respuesta tras los que un evento queda ABANDONED y deja de reintentarse (con estos
+      # valores, unas trece horas). Con el circuito abierto no se pregunta y no se gasta ninguno.
+      max-attempts: ${APP_MAINTENANCE_SYNC_RETRY_MAX_ATTEMPTS:30}

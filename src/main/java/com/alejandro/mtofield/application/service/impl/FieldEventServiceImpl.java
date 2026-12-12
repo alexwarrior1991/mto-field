@@ -9,6 +9,7 @@ import com.alejandro.mtofield.application.mapper.ProtoJson;
 import com.alejandro.mtofield.application.service.DomainEventPublisher;
 import com.alejandro.mtofield.application.service.FieldCommandService;
 import com.alejandro.mtofield.application.service.FieldEventService;
+import com.alejandro.mtofield.application.service.FieldEventSynchronizer;
 import com.alejandro.mtofield.configuration.AuditActorResolver;
 import com.alejandro.mtofield.configuration.maintenance.MaintenanceProperties;
 import com.alejandro.mtofield.configuration.metrics.FieldMetrics;
@@ -217,14 +218,29 @@ class FieldEventServiceImpl implements FieldEventService {
 
     @Override
     @Transactional
-    public void markFailed(UUID eventId, String error, Instant nextAttemptAt) {
-        eventRepository.markFailed(eventId, error, nextAttemptAt);
+    public void markRejected(UUID eventId, String reason) {
+        eventRepository.markRejected(eventId, reason);
     }
 
     @Override
     @Transactional
-    public void markRejected(UUID eventId, String reason) {
-        eventRepository.markRejected(eventId, reason);
+    public boolean markUnanswered(UUID eventId, String error) {
+        MaintenanceProperties.SyncRetry retry = maintenance.syncRetry();
+        boolean abandoned = eventRepository.markUnanswered(eventId, error, clock.instant(), Math.max(retry.interval().toSeconds(), 1),
+                        Math.max(retry.maxInterval().toSeconds(), 1), retry.maxAttempts())
+                .map(FieldEventSyncStatus.ABANDONED.name()::equals)
+                .orElse(false);
+        if (abandoned) {
+            LOGGER.warn("Event {} abandoned: mto-maintenance did not answer any of its {} attempts (last error: {}). It is not retried again; "
+                    + "docs/03-database.md says how to requeue it by hand", eventId, retry.maxAttempts(), error);
+        }
+        return abandoned;
+    }
+
+    @Override
+    @Transactional
+    public void deferRetry(UUID eventId, String error) {
+        eventRepository.deferRetry(eventId, error, clock.instant().plus(maintenance.syncRetry().interval()));
     }
 
     @Override
@@ -271,6 +287,7 @@ class FieldEventServiceImpl implements FieldEventService {
             case SYNCED, NOT_REQUIRED -> answer(context, EventResult.Outcome.APPLIED, null);
             case REJECTED -> answer(context, EventResult.Outcome.REJECTED, eventRepository.findById(stored.id())
                     .map(FieldEventRecord::getLastError).orElse(null));
+            case ABANDONED -> answer(context, EventResult.Outcome.REJECTED, FieldEventSynchronizer.SYNC_ABANDONED);
             case PENDING, FAILED -> answer(context, EventResult.Outcome.PENDING_SYNC, null);
         }
     }

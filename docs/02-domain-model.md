@@ -30,6 +30,11 @@ the `preferred_username` of the token has to be in it (a substitute joins withou
 without one (a local team, an older `mto-maintenance`), the team code has to be among the groups of the
 token, as before (`app.field.team-binding`); a supervisor joins any (`04-grpc-api.md`, *Security*). A
 `Join` that does not find the person rereads the shift once and keeps its crew of now.
+`mto-maintenance` is always asked **outside** the database transaction, at opening and at that
+reread: the shifts are read first, and only then the transaction opens (at a reread, a second one that
+looks the open shift up again, so a possession closed meanwhile is not written). What was read is a
+snapshot either way, and the partial unique index still decides, inside the transaction, that a shift
+is not in two open possessions.
 `open` copies the possession's state only for the partial unique index. `clear_of_track_at`, `_by`
 and `_device` record the team's clear-of-track, with `earthing_removed`; it is written once
 (`update ... where clear_of_track_at is null`), and `all_clear` is every shift having it.
@@ -91,6 +96,7 @@ heartbeat travels with `0` and is not stored. `kind` `TASK_STARTED`, `TASK_COMPL
 | `SYNCED` | `mto-maintenance` recorded it (`synced_at`) |
 | `FAILED` | `mto-maintenance` did not answer, or the retry took the event over from a work queue that did not get to it in time; it belongs to the retry, after `next_attempt_at` (`sync_attempts`, `last_error`) |
 | `REJECTED` | `mto-maintenance` said no; not retried |
+| `ABANDONED` | `mto-maintenance` did not answer any of the `sync-retry.max-attempts` attempts (`V6`); terminal like `REJECTED`: not retried, and it no longer holds the later events of its device |
 
 Each uploaded event gets an `EventResult` back on the stream: `APPLIED`, `REJECTED` (with the
 reason) or `PENDING_SYNC`. A task event is stored `PENDING` and queued; the per-device work queue
@@ -102,7 +108,7 @@ progress or completed, and a completion with the task already completed, count a
 (`CLAUDE.md`, *Synchronization with `mto-maintenance`*). With the client off every task event
 stays `PENDING` and is answered `PENDING_SYNC`. A resent task event is answered from its stored
 status: `PENDING`/`FAILED` → `PENDING_SYNC`, `SYNCED` → `APPLIED`, `REJECTED` → `REJECTED` with its
-reason. `Welcome.last_applied_sequence` is the
+reason, `ABANDONED` → `REJECTED` with `SYNC_ABANDONED: …`. `Welcome.last_applied_sequence` is the
 **contiguous** watermark of the device's events, so a device knows what to resend after a cut.
 
 Who tells `mto-maintenance` about a task event is decided by its row, never by reading and then
@@ -124,6 +130,41 @@ writing, because neither `start` nor `complete` is idempotent there:
 - **The retry never overtakes a device's queue**: a due event is not offered while its device has
   an earlier one (a lower `sequence`) unresolved and not yet due, which is in flight in its queue
   or waiting for its next attempt.
+- **An unanswered event holds its device, not the others.** When `mto-maintenance` does not answer an
+  event, the pass skips what is left of that device (the order between the start and the end of a
+  task is kept for the next pass) and goes on with the other devices. It used to stop altogether at
+  the first one, so a single event `mto-maintenance` could not answer (a 500 for that task) kept every
+  team of the night from synchronizing. The whole pass stops only at a general outage: the circuit
+  open (nobody is asked, and **no attempt is counted**: `deferRetry`), or two events in a row without
+  an answer.
+- **The devices whose oldest unresolved event has fewer attempts go first** (`findDueForSync`: ordered
+  by the `sync_attempts` of each device's head, then by arrival; every event of a device shares its
+  head's key, so a device keeps its own order, and between devices the order does not matter). The
+  pass gives up at two unanswered events in a row, and in plain order of arrival a head of events
+  `mto-maintenance` never answers (with the 30-minute ceiling, some sixty of them are due at any
+  time) spent those two attempts in every pass and the healthy events of other devices, arrived
+  later, were never reached. Now what is new goes ahead of the veterans of the backoff, so two fresh
+  events in a row without an answer do mean a general outage, and every unanswered attempt sends its
+  device further back: nothing waits behind another for ever.
+- **An attempt is counted once, and a notice that fails is not an attempt.** The synchronizer records
+  the outcome and then tells the device; an `EventResult` that cannot be issued (the database, the
+  pool) is a WARN and the recorded outcome stands. It used to escape to the retry, which counted the
+  same call to `mto-maintenance` again (two attempts, the wait doubled twice, an `ABANDONED` event
+  reported as `FAILED`). The device learns the outcome when it resends the event. Whatever does escape
+  the synchronizer (the outcome could not be recorded) is one unanswered attempt, in the work queue
+  as in the retry (`markUnanswered`: the same backoff and the same ceiling).
+- **The wait grows and ends.** After its n-th unanswered attempt an event is due again in
+  `interval × 2^(n-1)`, up to `max-interval` (1, 2, 4, 8, 16, 30, 30… minutes), decided with the
+  attempt count inside the writing statement (`markUnanswered`). The attempt that reaches
+  `max-attempts` (30, about thirteen hours) leaves it `ABANDONED`: a WARN, the counter
+  `field.event.sync{outcome="abandoned"}` and a final `EventResult{REJECTED, "SYNC_ABANDONED: …"}` to
+  the device, which would otherwise wait for an outcome that never comes.
+- **An abandoned event is resolved for its device**, like a rejected one: the later events of the
+  device go through. Holding them for ever behind an event nobody retries any more would turn one
+  lost event into the whole night of that device; and `mto-maintenance` accepts the completion of a
+  task whose start never reached it, so the usual pair (start abandoned, completion behind it) still
+  ends with the task completed. What is lost is that one event, and it is not silent: the row stays
+  with its `last_error`, and `03-database.md` says how to queue it again by hand.
 - **One retry pass at a time over all the replicas**: the pass runs under a PostgreSQL session
   advisory lock (`SessionAdvisoryLock`, a connection set aside for it, as the stock retry of
   `mto-maintenance`), and a replica that does not get it does nothing that time. A lock and not a

@@ -12,7 +12,6 @@ import com.alejandro.mtofield.application.service.FieldEventService;
 import com.alejandro.mtofield.application.service.FieldEventSynchronizer;
 import com.alejandro.mtofield.application.service.MaintenanceClient;
 import com.alejandro.mtofield.configuration.AuditActorResolver;
-import com.alejandro.mtofield.configuration.maintenance.MaintenanceProperties;
 import com.alejandro.mtofield.configuration.metrics.FieldMetrics;
 import com.alejandro.mtofield.domain.model.TaskSnapshot;
 import com.alejandro.mtofield.grpc.v1.DefectSeverity;
@@ -25,7 +24,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
-import java.time.Clock;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -42,7 +40,8 @@ import java.util.UUID;
  * completar una tarea {@code PENDING} (le pone el inicio), asi que un fin que adelanta a un inicio
  * que quedo FAILED se aplica igual, y ese inicio, al reintentarse, encuentra la tarea completada.</p>
  *
- * <p>Lo que no contesta queda FAILED hasta el siguiente intento; solo el primero avisa al
+ * <p>Lo que no contesta queda FAILED hasta el siguiente intento, cada vez mas espaciado, y
+ * ABANDONED al agotar el tope de intentos; solo el primero avisa al
  * dispositivo con {@code PENDING_SYNC}, los reintentos contestan cuando se resuelve. Una posesion
  * que se cerro mientras tanto no tiene a quien contestar: el evento queda igualmente como quedo.</p>
  */
@@ -59,17 +58,13 @@ class MaintenanceEventSynchronizer implements FieldEventSynchronizer {
     private final MaintenanceClient maintenance;
     private final FieldEventService events;
     private final FieldCommandService commands;
-    private final MaintenanceProperties properties;
-    private final Clock clock;
     private final FieldMetrics metrics;
 
     MaintenanceEventSynchronizer(MaintenanceClient maintenance, FieldEventService events, FieldCommandService commands,
-                                 MaintenanceProperties properties, Clock clock, FieldMetrics metrics) {
+                                 FieldMetrics metrics) {
         this.maintenance = maintenance;
         this.events = events;
         this.commands = commands;
-        this.properties = properties;
-        this.clock = clock;
         this.metrics = metrics;
     }
 
@@ -180,10 +175,29 @@ class MaintenanceEventSynchronizer implements FieldEventSynchronizer {
         return Outcome.REJECTED;
     }
 
+    /**
+     * Sin respuesta. Con el circuito abierto la llamada ni salio: el evento espera a la pasada
+     * siguiente sin gastar un intento. Si salio, el intento cuenta, la espera hasta el siguiente crece
+     * y, agotado el tope, el evento se abandona: el dispositivo recibe un REJECTED definitivo con
+     * {@link #SYNC_ABANDONED}, porque ya no le llegara otro resultado.
+     */
     private Outcome failed(SyncJob job, MaintenanceUnavailableException unavailable) {
-        LOGGER.warn("Event {}/{} could not be synchronized ({}): retry after {}", job.context().deviceId(), job.context().sequence(),
-                unavailable.getMessage(), properties.syncRetry().interval());
-        events.markFailed(job.eventId(), unavailable.getMessage(), clock.instant().plus(properties.syncRetry().interval()));
+        if (unavailable.isCircuitOpen()) {
+            LOGGER.info("Event {}/{} not passed on: the circuit is open; it waits for the next pass", job.context().deviceId(),
+                    job.context().sequence());
+            events.deferRetry(job.eventId(), unavailable.getMessage());
+            metrics.recordSync(Outcome.DEFERRED);
+            if (!job.retry()) {
+                answer(job.context(), EventResult.Outcome.PENDING_SYNC, null);
+            }
+            return Outcome.DEFERRED;
+        }
+        LOGGER.warn("Event {}/{} could not be synchronized ({})", job.context().deviceId(), job.context().sequence(), unavailable.getMessage());
+        if (events.markUnanswered(job.eventId(), unavailable.getMessage())) {
+            metrics.recordSync(Outcome.ABANDONED);
+            answer(job.context(), EventResult.Outcome.REJECTED, SYNC_ABANDONED);
+            return Outcome.ABANDONED;
+        }
         metrics.recordSync(Outcome.FAILED);
         if (!job.retry()) {
             answer(job.context(), EventResult.Outcome.PENDING_SYNC, null);
@@ -191,7 +205,15 @@ class MaintenanceEventSynchronizer implements FieldEventSynchronizer {
         return Outcome.FAILED;
     }
 
-    /** La posesion puede haberse cerrado mientras el evento esperaba: entonces no hay a quien contestar, y el evento queda como quedo. */
+    /**
+     * El aviso al dispositivo, despues de apuntar como quedo el evento. La posesion puede haberse
+     * cerrado mientras el evento esperaba: entonces no hay a quien contestar. Y un aviso que falla por
+     * otra cosa (la base, el pool) <strong>no es un intento fallido</strong>: el resultado ya esta
+     * apuntado y es el que se devuelve. Si esto lanzara, quien llama lo tomaria por un intento sin
+     * respuesta y lo contaria otra vez (dos intentos y la espera doblada dos veces por una sola
+     * llamada a mantenimiento, o un evento ya ABANDONED devuelto como FAILED). El dispositivo que se
+     * quedo sin aviso lo recibe al reenviar el evento, que se contesta con lo apuntado.
+     */
     private void answer(EventContext context, EventResult.Outcome outcome, String reason) {
         try {
             commands.issue(context.possessionId(), CommandDraft.eventResult(context.shiftId(), context.sequence(), outcome, reason),
@@ -199,6 +221,9 @@ class MaintenanceEventSynchronizer implements FieldEventSynchronizer {
         } catch (BusinessException noLongerOpen) {
             LOGGER.info("No EventResult for event {}/{}: possession {} is no longer open ({})", context.deviceId(), context.sequence(),
                     context.possessionId(), noLongerOpen.getReason());
+        } catch (RuntimeException unnotified) {
+            LOGGER.warn("Event {}/{} is recorded as {} but its EventResult could not be issued: {}", context.deviceId(), context.sequence(),
+                    outcome, unnotified.toString());
         }
     }
 

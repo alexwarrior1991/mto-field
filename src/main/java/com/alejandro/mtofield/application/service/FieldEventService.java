@@ -43,9 +43,22 @@ public interface FieldEventService {
 
     void markSynced(UUID eventId);
 
-    void markFailed(UUID eventId, String error, Instant nextAttemptAt);
-
     void markRejected(UUID eventId, String reason);
+
+    /**
+     * mto-maintenance no contesto este intento. El evento queda FAILED con su siguiente intento a una
+     * espera que se dobla con cada uno (hasta {@code sync-retry.max-interval}) o, si era el ultimo de
+     * {@code sync-retry.max-attempts}, ABANDONED: terminal, con su WARN y su metrica.
+     *
+     * @return {@code true} si quedo abandonado
+     */
+    boolean markUnanswered(UUID eventId, String error);
+
+    /**
+     * El circuito estaba abierto y a mto-maintenance no se le llego a preguntar: FAILED para la pasada
+     * siguiente, sin contar un intento.
+     */
+    void deferRetry(UUID eventId, String error);
 
     /** La marca de agua contigua del dispositivo: todo lo <= N esta guardado. */
     long contiguousWatermark(String deviceId);
@@ -60,8 +73,9 @@ public interface FieldEventService {
 
     /**
      * Los eventos de tarea que toca reintentar contra mto-maintenance (FAILED, o PENDING con su
-     * siguiente intento vencido), en orden de llegada y con su contexto reconstruido del payload. No
-     * salen los de un dispositivo que tiene delante otro evento sin resolver y sin vencer.
+     * siguiente intento vencido), con su contexto reconstruido del payload. No
+     * salen los de un dispositivo que tiene delante otro evento sin resolver y sin vencer. Primero los
+     * dispositivos cuyo evento mas antiguo lleva menos intentos; los de un mismo dispositivo, en su orden.
      */
     List<SyncJob> dueForRetry(int limit);
 }

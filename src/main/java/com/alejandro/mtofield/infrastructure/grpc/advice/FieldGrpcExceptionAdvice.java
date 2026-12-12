@@ -14,8 +14,12 @@ import com.alejandro.mtofield.infrastructure.grpc.GrpcErrors;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import jakarta.validation.ConstraintViolationException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.grpc.server.advice.GrpcAdvice;
 import org.springframework.grpc.server.advice.GrpcExceptionHandler;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 import java.util.Map;
 
@@ -29,9 +33,12 @@ import java.util.Map;
 @GrpcAdvice
 public class FieldGrpcExceptionAdvice {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(FieldGrpcExceptionAdvice.class);
+
     public static final String PENDING_TEAMS = "pending_teams";
     public static final String MAINTENANCE_STATUS = "maintenance_status";
     public static final String MAINTENANCE_ERROR_CODE = "maintenance_error_code";
+    public static final String REASON_DATABASE_UNAVAILABLE = "DATABASE_UNAVAILABLE";
 
     @GrpcExceptionHandler(PossessionNotFoundException.class)
     public StatusRuntimeException notFound(PossessionNotFoundException exception) {
@@ -68,6 +75,18 @@ public class FieldGrpcExceptionAdvice {
                 ? Map.of(MAINTENANCE_STATUS, String.valueOf(exception.getStatus()))
                 : Map.of(MAINTENANCE_STATUS, String.valueOf(exception.getStatus()), MAINTENANCE_ERROR_CODE, exception.getErrorCode());
         return GrpcErrors.of(Status.Code.FAILED_PRECONDITION, exception.getReason(), exception.getMessage(), metadata);
+    }
+
+    /**
+     * No hay conexion con la base: el pool agotado (nadie devolvio una en
+     * {@code spring.datasource.hikari.connection-timeout}) o la base caida. No se ha escrito nada y la
+     * llamada se puede repetir: UNAVAILABLE, que es lo que un cliente gRPC reintenta, y no el UNKNOWN de
+     * un fallo sin traducir. El detalle (la URL, el pool) se queda en el log, no viaja.
+     */
+    @GrpcExceptionHandler({CannotCreateTransactionException.class, DataAccessResourceFailureException.class})
+    public StatusRuntimeException databaseUnavailable(RuntimeException exception) {
+        LOGGER.warn("No database connection for a call: {}", exception.toString());
+        return GrpcErrors.of(Status.Code.UNAVAILABLE, REASON_DATABASE_UNAVAILABLE, "The database is not available right now; retry the call");
     }
 
     @GrpcExceptionHandler(InvalidPossessionRequestException.class)

@@ -2,6 +2,8 @@ package com.alejandro.mtofield.infrastructure.persistence;
 
 import com.alejandro.mtofield.configuration.JpaAuditingConfiguration;
 import com.alejandro.mtofield.infrastructure.persistence.entity.FieldCommandRecord;
+import com.alejandro.mtofield.infrastructure.persistence.entity.FieldEventRecord;
+import com.alejandro.mtofield.infrastructure.persistence.entity.FieldEventSyncStatus;
 import com.alejandro.mtofield.infrastructure.persistence.entity.Possession;
 import com.alejandro.mtofield.infrastructure.persistence.entity.PossessionShift;
 import com.alejandro.mtofield.infrastructure.persistence.entity.PossessionStatus;
@@ -36,6 +38,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -179,14 +182,14 @@ class FieldRepositoryDataJpaTest extends PostgreSQLTestContainer {
             events.insertIfMissing(eventId, "dev-sync", 1, possession.getId(), UUID.randomUUID(), "TASK_STARTED",
                     Instant.now(), "campo.tecnico1", "{}", "PENDING", Instant.now());
 
-            assertThat(events.markFailed(eventId, "timeout", Instant.now())).isEqualTo(1);
+            assertThat(events.deferRetry(eventId, "timeout", Instant.now())).isEqualTo(1);
             // Sin limite: la base la comparten los tests del servicio gRPC, que dejan eventos PENDING.
             assertThat(events.findDueForSync(Instant.now().plusSeconds(1), Limit.unlimited()))
                     .extracting(record -> record.getId()).contains(eventId);
             assertThat(events.markSynced(eventId)).isEqualTo(1);
             assertThat(events.findDueForSync(Instant.now().plusSeconds(1), Limit.unlimited()))
                     .extracting(record -> record.getId()).doesNotContain(eventId);
-            assertThat(events.markFailed(eventId, "again", Instant.now())).isZero();
+            assertThat(events.deferRetry(eventId, "again", Instant.now())).isZero();
             assertThat(events.markRejected(eventId, "no")).isZero();
         }
 
@@ -241,6 +244,133 @@ class FieldRepositoryDataJpaTest extends PostgreSQLTestContainer {
 
             assertThat(events.markSynced(inFlight)).isEqualTo(1);
             assertThat(events.findDueForSync(now, Limit.unlimited())).extracting(record -> record.getId()).contains(behind, other);
+        }
+
+        /**
+         * El orden de la pasada: primero los dispositivos cuyo evento sin resolver mas antiguo lleva menos
+         * intentos, y los de cada dispositivo en el suyo. Un veterano de la espera (su cabecera lleva tres
+         * intentos sin respuesta) llego antes que un dispositivo nuevo, y aun asi va detras, con todo lo
+         * suyo: tambien su segundo evento, que no lleva ninguno. Por orden de llegada a secas, sesenta
+         * veteranos que mantenimiento nunca contesta gastaban los dos intentos de cada pasada y lo nuevo
+         * no se alcanzaba nunca. Quien resuelve su cabecera vuelve a contar por la siguiente.
+         */
+        @Test
+        void theDevicesWhoseOldestUnresolvedEventHasFewerAttemptsGoFirstAndEachDeviceKeepsItsOwnOrder() {
+            Possession possession = possessions.saveAndFlush(possession());
+            Instant now = Instant.now();
+            String veteran = "dev-veteran-" + UUID.randomUUID();
+            String fresh = "dev-fresh-" + UUID.randomUUID();
+            UUID veteranHead = insertTaskEvent(possession, veteran, 1, now.minusSeconds(5));
+            UUID veteranNext = insertTaskEvent(possession, veteran, 2, now.minusSeconds(5));
+            UUID freshHead = insertTaskEvent(possession, fresh, 1, now.minusSeconds(5));
+            UUID freshNext = insertTaskEvent(possession, fresh, 2, now.minusSeconds(5));
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                assertThat(events.markUnanswered(veteranHead, "no answer", now.minusSeconds(3600), 1, 1, 30)).contains("FAILED");
+            }
+            // El veterano llego una hora antes; lo nuevo, ahora, y su segundo evento un instante despues.
+            arrivedAt(veteranHead, now.minusSeconds(3600));
+            arrivedAt(veteranNext, now.minusSeconds(3599));
+            arrivedAt(freshHead, now.minusSeconds(2));
+            arrivedAt(freshNext, now.minusSeconds(1));
+            entityManager.clear();
+            List<UUID> mine = List.of(veteranHead, veteranNext, freshHead, freshNext);
+
+            // Sin limite y filtrando lo propio: la base la comparten los tests del servicio gRPC.
+            assertThat(events.findDueForSync(now, Limit.unlimited()).stream().map(FieldEventRecord::getId).filter(mine::contains))
+                    .containsExactly(freshHead, freshNext, veteranHead, veteranNext);
+
+            // Resuelta la cabecera del veterano, la suya es su segundo evento, sin intentos: a su sitio por llegada.
+            assertThat(events.markSynced(veteranHead)).isEqualTo(1);
+            entityManager.clear();
+            assertThat(events.findDueForSync(now, Limit.unlimited()).stream().map(FieldEventRecord::getId).filter(mine::contains))
+                    .containsExactly(veteranNext, freshHead, freshNext);
+            assertThat(events.findDueForSync(now, Limit.of(1))).hasSize(1);
+        }
+
+        /**
+         * Cada enumerado de Java tiene exactamente los valores de su tipo de PostgreSQL: un valor de mas en
+         * Java es un insert que la base rechaza, y uno de mas en la base (una migracion sin su constante), una
+         * fila que Hibernate no sabe leer. Solo los tipos del esquema de este test.
+         */
+        @Test
+        void everyJavaEnumHasExactlyTheValuesOfItsPostgreSQLType() {
+            Map<String, Class<? extends Enum<?>>> enums = Map.of(
+                    "possession_status", com.alejandro.mtofield.infrastructure.persistence.entity.PossessionStatus.class,
+                    "field_command_kind", com.alejandro.mtofield.infrastructure.persistence.entity.FieldCommandKind.class,
+                    "field_event_kind", com.alejandro.mtofield.infrastructure.persistence.entity.FieldEventKind.class,
+                    "field_event_sync_status", FieldEventSyncStatus.class);
+
+            enums.forEach((type, javaEnum) -> {
+                @SuppressWarnings("unchecked")
+                List<String> labels = entityManager.createNativeQuery("""
+                        select cast(e.enumlabel as text)
+                          from pg_enum e
+                          join pg_type t on t.oid = e.enumtypid
+                          join pg_namespace n on n.oid = t.typnamespace
+                         where n.nspname = current_schema()
+                           and t.typname = :type
+                        """).setParameter("type", type).getResultList();
+                assertThat(labels).as("los valores de %s frente a %s", type, javaEnum.getSimpleName())
+                        .containsExactlyInAnyOrderElementsOf(java.util.Arrays.stream(javaEnum.getEnumConstants()).map(Enum::name).toList());
+            });
+            @SuppressWarnings("unchecked")
+            List<String> types = entityManager.createNativeQuery("""
+                    select distinct cast(t.typname as text)
+                      from pg_enum e
+                      join pg_type t on t.oid = e.enumtypid
+                      join pg_namespace n on n.oid = t.typnamespace
+                     where n.nspname = current_schema()
+                    """).getResultList();
+            assertThat(types).as("un tipo enumerado nuevo en una migracion se compara aqui con su enumerado de Java")
+                    .containsExactlyInAnyOrderElementsOf(enums.keySet());
+        }
+
+        /**
+         * Un intento sin respuesta lo decide la sentencia: cuenta el intento y deja el siguiente a una espera
+         * que se dobla con cada uno, hasta el techo; el que llega al tope deja el evento ABANDONED, sin
+         * siguiente intento. Hasta V6 se reintentaba cada minuto para siempre. Abandonado ya no se reclama ni
+         * se mueve, y deja de retener a lo que sigue de su dispositivo.
+         */
+        @Test
+        void anUnansweredAttemptBacksOffExponentiallyUpToTheCeilingAndTheLastOneAbandonsTheEvent() {
+            Possession possession = possessions.saveAndFlush(possession());
+            Instant now = Instant.parse("2026-10-09T22:00:00Z");
+            String device = "dev-backoff-" + UUID.randomUUID();
+            UUID unanswered = insertTaskEvent(possession, device, 1, now.minusSeconds(5));
+            UUID behind = insertTaskEvent(possession, device, 2, now.minusSeconds(5));
+            int maxAttempts = 6;
+
+            long[] expectedWaits = {60, 120, 240, 300, 300};
+            for (int attempt = 1; attempt <= expectedWaits.length; attempt++) {
+                assertThat(events.markUnanswered(unanswered, "no answer #" + attempt, now, 60, 300, maxAttempts)).contains("FAILED");
+                entityManager.clear();
+                FieldEventRecord failed = events.findById(unanswered).orElseThrow();
+                assertThat(failed.getSyncAttempts()).isEqualTo(attempt);
+                assertThat(failed.getNextAttemptAt()).as("la espera tras el intento %d", attempt).isEqualTo(now.plusSeconds(expectedWaits[attempt - 1]));
+                assertThat(failed.getLastError()).isEqualTo("no answer #" + attempt);
+            }
+            assertThat(events.findDueForSync(now, Limit.unlimited())).extracting(FieldEventRecord::getId)
+                    .as("detras de uno sin resolver que espera su intento").doesNotContain(unanswered, behind);
+
+            assertThat(events.deferRetry(unanswered, "circuit open", now.plusSeconds(60))).isEqualTo(1);
+            entityManager.clear();
+            assertThat(events.findById(unanswered).orElseThrow().getSyncAttempts()).as("no preguntar no es un intento").isEqualTo(5);
+
+            assertThat(events.markUnanswered(unanswered, "no answer, last", now, 60, 300, maxAttempts)).contains("ABANDONED");
+            entityManager.clear();
+            assertThat(events.findById(unanswered)).get().satisfies(abandoned -> {
+                assertThat(abandoned.getSyncStatus()).isEqualTo(FieldEventSyncStatus.ABANDONED);
+                assertThat(abandoned.getSyncAttempts()).isEqualTo(maxAttempts);
+                assertThat(abandoned.getNextAttemptAt()).isNull();
+                assertThat(abandoned.getLastError()).isEqualTo("no answer, last");
+            });
+
+            assertThat(events.markUnanswered(unanswered, "again", now, 60, 300, maxAttempts)).as("terminal").isEmpty();
+            assertThat(events.claimForRetry(unanswered, now.plusSeconds(86_400), now.plusSeconds(86_500))).isZero();
+            assertThat(events.deferRetry(unanswered, "again", now)).isZero();
+            assertThat(events.markSynced(unanswered)).isZero();
+            assertThat(events.findDueForSync(now, Limit.unlimited())).extracting(FieldEventRecord::getId)
+                    .as("abandonado esta resuelto: lo que sigue de su dispositivo pasa").contains(behind).doesNotContain(unanswered);
         }
     }
 
@@ -655,6 +785,11 @@ class FieldRepositoryDataJpaTest extends PostgreSQLTestContainer {
     private int insertEvent(Possession possession, UUID shiftId, String deviceId, long sequence) {
         return events.insertIfMissing(UUID.randomUUID(), deviceId, sequence, possession.getId(), shiftId, "COMMAND_ACK",
                 Instant.now(), "campo.tecnico1", "{\"deviceId\":\"" + deviceId + "\"}", "NOT_REQUIRED", null);
+    }
+
+    private void arrivedAt(UUID eventId, Instant receivedAt) {
+        assertThat(entityManager.createNativeQuery("update field_event set received_at = :receivedAt where id = :id")
+                .setParameter("receivedAt", java.sql.Timestamp.from(receivedAt)).setParameter("id", eventId).executeUpdate()).isEqualTo(1);
     }
 
     private UUID insertTaskEvent(Possession possession, String deviceId, long sequence, Instant nextAttemptAt) {

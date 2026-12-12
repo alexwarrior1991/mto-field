@@ -34,4 +34,7 @@ ENV SPRING_PROFILES_ACTIVE=prod \
 EXPOSE 8080 9090
 
 USER 1001
-ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar /app/app.jar"]
+# exec: la JVM sustituye al shell y es el PID 1, asi que recibe el SIGTERM del orquestador y hace su
+# parada ordenada (el grace-period de gRPC, el goodbye del bus de replicas). Sin exec la senal se
+# quedaba en el shell y el contenedor moria con SIGKILL al acabar el plazo.
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]

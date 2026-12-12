@@ -137,6 +137,17 @@ class MtoFieldApplicationTests extends PostgreSQLTestContainer {
         assertThat(context.getBean(MaintenanceClient.class).isEnabled()).isFalse();
     }
 
+    /**
+     * Lo que una llamada espera una conexion del pool: 10 s y no los 30 s por defecto de Hikari. Pasado, la
+     * unaria es UNAVAILABLE (DATABASE_UNAVAILABLE) y el stream se cierra como reintentable.
+     */
+    @Test
+    void aCallWaitsForAPoolConnectionTenSecondsAndNotHikarisThirty() throws Exception {
+        com.zaxxer.hikari.HikariDataSource pool = context.getBean(javax.sql.DataSource.class).unwrap(com.zaxxer.hikari.HikariDataSource.class);
+
+        assertThat(pool.getConnectionTimeout()).isEqualTo(10_000);
+    }
+
     @Test
     void theTracingBridgeIsInTheContext() {
         assertThat(tracer).isNotNull();

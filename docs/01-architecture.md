@@ -107,6 +107,43 @@ only the retry and the relay can wait on the network, and the rest wait on the d
 which the tick could reread nothing either. The `outbox-dispatch` thread of the immediate dispatch
 is not one of these: it stays one platform thread of its own.
 
+## Deadlines of what this service waits for
+
+Nothing that waits for Keycloak, for `mto-maintenance` or for a database connection waits without a
+limit:
+
+| Wait | Limit | Property (variable) |
+|---|---|---|
+| The JWK Set the JWTs are validated with (lazy, cached by Spring Security) | connect 2 s, read 3 s (Spring Security's default is 30 s + 30 s) | `app.keycloak.http.jwk-set-connect-timeout`, `jwk-set-read-timeout` (`KEYCLOAK_JWK_SET_*`) |
+| The token of `mto-field-svc` (`client_credentials`) | connect 2 s, the whole answer 5 s (Spring Security's default client has **no** timeout) | `app.keycloak.http.token-connect-timeout`, `token-read-timeout` (`KEYCLOAK_TOKEN_*`) |
+| Each call to `mto-maintenance` | connect 2 s, read 10 s, and 10 s for the whole call in the circuit `maintenance` | `spring.http.clients.*` (`APP_MAINTENANCE_CONNECT_TIMEOUT`, `APP_MAINTENANCE_READ_TIMEOUT`), `app.maintenance.circuit-breaker.timeout` |
+| A connection of the pool | 10 s (Hikari's default is 30 s) | `spring.datasource.hikari.connection-timeout` (`DATABASE_POOL_CONNECTION_TIMEOUT`) |
+
+`KeycloakHttpClients` builds the first two as Spring Security builds its defaults (the same message
+converters and OAuth2 error handler for the token, the same `RestTemplate` for the JWK Set) with the
+timeouts added; they are the classes of `mto-resources`, with the same names. Before, a Keycloak that
+accepted the connection and never answered the token request was only cut by the time limiter of the
+circuit, which abandons the thread still hanging. A token request that times out is an
+`OAuth2AuthorizationException`, which the client turns into `MaintenanceUnavailableException` like any
+other outage. A JWK Set that cannot be downloaded is `UNAUTHENTICATED` for that call, as before, only
+sooner: there is no outage tolerance for it.
+
+A call that gets no database connection (the pool exhausted past its timeout, or the database down)
+wrote nothing and can be repeated: a unary call answers `UNAVAILABLE` with the reason
+`DATABASE_UNAVAILABLE` (`FieldGrpcExceptionAdvice`; it was `UNKNOWN`), and a message inside a stream
+closes it with `UNAVAILABLE EVENT_NOT_APPLIED`, as any server failure applying it does.
+
+**No HTTP call is made with a database transaction open.** `PossessionService.open` and
+`refreshCrew` read the shifts from `mto-maintenance` first and open their transaction afterwards
+(`02-domain-model.md`); the task events are told from the work queues and the retry, which hold no
+connection while they wait.
+
+No global `lock_timeout`, on purpose. The row locks here are part of the rules and short: the
+possession row serializes the command counter, the close and the count of who is still on the track,
+for the length of one statement or one small transaction, and the retry pass takes a session advisory
+lock without waiting (`pg_try_advisory_lock`). A global timeout would turn an evacuation order that
+queued behind another command into an error, which is the one thing this service must not do.
+
 ## Integrations
 
 | Direction | Peer | Mechanism |

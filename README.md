@@ -48,11 +48,14 @@ The ones without a default in the `prod` profile come first:
 | `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_AUDIENCE` | `mto-field-api` |
 | `KEYCLOAK_TOKEN_URI` | Token endpoint of the realm, for the service account |
 | `KEYCLOAK_SERVICE_CLIENT_ID`, `KEYCLOAK_SERVICE_CLIENT_SECRET` | Service account `mto-field-svc` used to call `mto-maintenance` (`maintenance-read` and `maintenance-write`, granted by `apply-partials.sh`) |
+| `KEYCLOAK_TOKEN_CONNECT_TIMEOUT`, `KEYCLOAK_TOKEN_READ_TIMEOUT` | Timeouts of the token request of the service account (`2s`, `5s`); Spring Security's default client has none |
+| `KEYCLOAK_JWK_SET_CONNECT_TIMEOUT`, `KEYCLOAK_JWK_SET_READ_TIMEOUT` | Timeouts of the download of the JWK Set the JWTs are validated with (`2s`, `3s`; the default is 30 s + 30 s) |
+| `DATABASE_POOL_CONNECTION_TIMEOUT` | How long a call waits for a connection of the pool, in ms (`10000`; Hikari's default is 30 s). Past it a unary call is `UNAVAILABLE` (`DATABASE_UNAVAILABLE`) |
 | `MTO_MAINTENANCE_URL` | Base URL of `mto-maintenance` (`http://localhost:8083` from the IDE) |
 | `SERVER_PORT`, `SPRING_GRPC_SERVER_PORT` | HTTP (Actuator) and gRPC ports inside the process: `8087` / `9094` in `dev`, `8080` / `9090` in the image |
 | `APP_PORT`, `APP_GRPC_PORT` | Host ports published by `compose.yaml` here (`8087` / `9094`) |
 | `APP_MAINTENANCE_ENABLED` | `true` (default): shifts read from `mto-maintenance`, task events passed on to it; `false`: the `NoOp` client invents the shifts (any id opens a possession) and task events stay `PENDING` |
-| `APP_MAINTENANCE_SYNC_RETRY_ENABLED`, `APP_MAINTENANCE_SYNC_RETRY_INTERVAL` | Retry of the task events `mto-maintenance` did not answer (`PT1M`) |
+| `APP_MAINTENANCE_SYNC_RETRY_ENABLED`, `APP_MAINTENANCE_SYNC_RETRY_INTERVAL`, `_MAX_INTERVAL`, `_MAX_ATTEMPTS` | Retry of the task events `mto-maintenance` did not answer: a pass every `PT1M`; an event waits `PT1M` after its first unanswered attempt and twice as long after each one, up to `PT30M`, and after `30` unanswered attempts it is `ABANDONED` (not retried again, WARN, `field.event.sync{outcome="abandoned"}`) |
 | `APP_MAINTENANCE_CONNECT_TIMEOUT`, `APP_MAINTENANCE_READ_TIMEOUT`, `APP_MAINTENANCE_CB_*` | Timeouts and the thresholds of the circuit breaker `maintenance` |
 | `SPRING_GRPC_SERVER_KEEPALIVE_TIME`, `_TIMEOUT`, `_PERMIT_TIME`, `_MAX_IDLE_TIME` | Transport keepalive (`20s`, `10s`, `10s`; a dead TCP connection is noticed in time + timeout; `permit.time` must not exceed the client's ping interval, 20 s in the simulator, or the server answers `GOAWAY ENHANCE_YOUR_CALM`) and the idle close of a connection without calls (`5m`); not the application heartbeat. grpc-java accepts no keepalive time under 10 s |
 | `SPRING_GRPC_SERVER_INBOUND_METADATA_MAX_SIZE` | Metadata the server admits per call (`16KB`), where the JWT travels: the worst-case token of the realm measures about 4963 bytes of metadata, under half (`SecurityLayerTest` reads the limit and fails at half). It was `8KB` until `mto-resources` and the position profiles |
@@ -268,7 +271,8 @@ circuit breaker `maintenance` reports into the health. Traces go to the OTLP col
 OTLP metrics export is off. The metrics of the channel (`FieldMetrics`: `field.streams.open`,
 `field.stream.outbound.depth`, `field.stream.not_ready`, `field.work_queue.depth`,
 `field.teams.connected`, `field.commands.pending_ack`, `field.command.ack.time`, and
-`field.event.sync` tagged by outcome: `synced`, `rejected`, `failed`) and those of the outbox
+`field.event.sync` tagged by outcome: `synced`, `rejected`, `failed`, `deferred` (the circuit was open and
+`mto-maintenance` was not asked) and `abandoned`, the one to alert on) and those of the outbox
 (`outbox.messages.pending`, `.in.progress`, `.failed`, `outbox.pending.oldest.age.seconds`,
 `outbox.publish.total`, `outbox.claim.lost.total`: a claim another replica took before the publish, which is skipped) are on the same endpoint, and each processed message is one observation (`field.event`, tagged by kind): a span
 per call is useless for a stream that lasts the whole night.

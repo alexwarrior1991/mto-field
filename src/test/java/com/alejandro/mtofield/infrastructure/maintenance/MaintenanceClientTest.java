@@ -4,6 +4,21 @@ import com.alejandro.mtofield.application.dto.CompleteTaskCommand;
 import com.alejandro.mtofield.application.exception.MaintenanceRejectedException;
 import com.alejandro.mtofield.application.exception.MaintenanceUnavailableException;
 import com.alejandro.mtofield.configuration.maintenance.MaintenanceClientConfiguration;
+import com.alejandro.mtofield.configuration.security.KeycloakHttpProperties;
+import com.sun.net.httpserver.HttpServer;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.security.oauth2.client.InMemoryOAuth2AuthorizedClientService;
+import org.springframework.security.oauth2.client.registration.InMemoryClientRegistrationRepository;
+import org.springframework.security.oauth2.core.AuthorizationGrantType;
+import org.springframework.security.oauth2.core.OAuth2AuthorizationException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CopyOnWriteArrayList;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import com.alejandro.mtofield.configuration.maintenance.MaintenanceProperties;
 import com.alejandro.mtofield.domain.model.ShiftSnapshot;
 import com.alejandro.mtofield.domain.model.TaskSnapshot;
@@ -260,11 +275,15 @@ class MaintenanceClientTest {
                 .contentType(MediaType.TEXT_PLAIN).body("upstream down"));
 
         assertThatThrownBy(() -> client.findShift(shiftId)).isInstanceOf(MaintenanceUnavailableException.class);
-        assertThatThrownBy(() -> client.findShift(shiftId)).isInstanceOf(MaintenanceUnavailableException.class).hasMessageContaining("upstream down");
+        MaintenanceUnavailableException down = catchThrowableOfType(MaintenanceUnavailableException.class, () -> client.findShift(shiftId));
+        assertThat(down).hasMessageContaining("upstream down");
+        assertThat(down.isCircuitOpen()).as("mantenimiento contesto mal: es un intento").isFalse();
         assertThat(circuit()).isEqualTo(CircuitBreaker.State.OPEN);
 
         // Tercera llamada: el servidor simulado no espera nada mas, asi que si llegara fallaria el test.
-        assertThatThrownBy(() -> client.findShift(shiftId)).isInstanceOf(MaintenanceUnavailableException.class).hasMessageContaining("unavailable");
+        MaintenanceUnavailableException notAsked = catchThrowableOfType(MaintenanceUnavailableException.class, () -> client.findShift(shiftId));
+        assertThat(notAsked).hasMessageContaining("unavailable");
+        assertThat(notAsked.isCircuitOpen()).as("la llamada no salio: quien reintenta no la cuenta como un intento").isTrue();
         server.verify();
     }
 
@@ -338,6 +357,106 @@ class MaintenanceClientTest {
                     assertThat(context.getBean(RestClientMaintenanceClient.class).findShift(shiftId)).isPresent();
                     maintenance.verify();
                 });
+    }
+
+    /**
+     * Un Keycloak que acepta la conexion y no contesta al pedirle el token: el cliente de token por defecto
+     * de Spring Security no tiene plazo, y la llamada solo la cortaba el plazo del circuito (aqui, medio
+     * minuto), dejando el hilo colgado. Con {@code app.keycloak.http.token-read-timeout} la corta el propio
+     * cliente de token, y sale como mantenimiento no disponible.
+     */
+    @Test
+    void aKeycloakThatAcceptsTheTokenRequestAndNeverAnswersIsMaintenanceUnavailableWithinTheTokenTimeout() throws Exception {
+        try (ServerSocket mute = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            RestClientMaintenanceClient wired = wiredClient("http://127.0.0.1:1",
+                    "http://127.0.0.1:" + mute.getLocalPort() + "/realms/mto/protocol/openid-connect/token");
+
+            MaintenanceUnavailableException down = assertTimeoutPreemptively(Duration.ofSeconds(5),
+                    () -> assertThrows(MaintenanceUnavailableException.class, () -> wired.findShift(UUID.randomUUID())),
+                    "The token request has no timeout");
+
+            assertInstanceOf(OAuth2AuthorizationException.class, down.getCause(), "It is the token request that timed out");
+        }
+    }
+
+    /**
+     * El cliente de token con plazo sigue siendo el de OAuth2: manda el formulario de client_credentials con
+     * el secreto en Basic, lee la respuesta de token (el Bearer sale hacia mto-maintenance) y convierte un 400
+     * de OAuth2 en su error, que sale como mantenimiento no disponible.
+     */
+    @Test
+    void theTokenClientWithTimeoutsStillSpeaksOAuth2AndTheTokenTravelsAsBearer() throws Exception {
+        List<String> tokenRequests = new CopyOnWriteArrayList<>();
+        List<String> bearers = new CopyOnWriteArrayList<>();
+        UUID shiftId = UUID.randomUUID();
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/realms/mto/protocol/openid-connect/token", exchange -> {
+            tokenRequests.add(exchange.getRequestHeaders().getFirst("Content-Type") + "|" + exchange.getRequestHeaders().getFirst("Authorization")
+                    + "|" + new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            respond(exchange, 200, "{\"access_token\":\"the-token\",\"token_type\":\"Bearer\",\"expires_in\":300}");
+        });
+        server.createContext("/realms/disabled/token", exchange -> respond(exchange, 400,
+                "{\"error\":\"unauthorized_client\",\"error_description\":\"Client not enabled to retrieve service account\"}"));
+        server.createContext("/api/v1/maintenance/shifts/", exchange -> {
+            bearers.add(exchange.getRequestHeaders().getFirst("Authorization"));
+            respond(exchange, 200, "{\"id\":\"%s\",\"code\":\"SH-000001\",\"shiftDate\":\"2026-10-09\",\"team\":{\"code\":\"EQ\",\"name\":\"Equipo\"},\"status\":\"IN_PROGRESS\"}"
+                    .formatted(shiftId));
+        });
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+
+            assertThat(wiredClient(base, base + "/realms/mto/protocol/openid-connect/token").findShift(shiftId)).isPresent();
+
+            assertThat(bearers).containsExactly("Bearer the-token");
+            assertThat(tokenRequests).hasSize(1);
+            assertThat(tokenRequests.getFirst()).startsWith("application/x-www-form-urlencoded").contains("|Basic ")
+                    .endsWith("grant_type=client_credentials");
+
+            MaintenanceUnavailableException disabled = assertThrows(MaintenanceUnavailableException.class,
+                    () -> wiredClient(base, base + "/realms/disabled/token").findShift(shiftId));
+            assertThat(assertInstanceOf(OAuth2AuthorizationException.class, disabled.getCause()).getError().getErrorCode())
+                    .as("The OAuth2 error handler is still there").isEqualTo("unauthorized_client");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /**
+     * El cliente como lo arma la configuracion real, con su gestor de tokens, contra ese Keycloak y con plazos de
+     * test. El plazo del circuito es largo a proposito: lo que corta la espera tiene que ser el cliente de token.
+     */
+    private static RestClientMaintenanceClient wiredClient(String maintenanceUrl, String tokenUri) {
+        ClientRegistration registration = ClientRegistration.withRegistrationId("mto-services")
+                .clientId("mto-field-svc")
+                .clientSecret("not-a-secret")
+                .authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS)
+                .tokenUri(tokenUri)
+                .build();
+        ClientRegistrationRepository registrations = new InMemoryClientRegistrationRepository(registration);
+        DefaultListableBeanFactory beans = new DefaultListableBeanFactory();
+        beans.registerSingleton("registrations", registrations);
+        beans.registerSingleton("authorizedClients", new InMemoryOAuth2AuthorizedClientService(registrations));
+        Duration timeout = Duration.ofMillis(300);
+        MaintenanceProperties properties = new MaintenanceProperties(true, maintenanceUrl, "mto-services",
+                new MaintenanceProperties.CircuitBreaker(10, 5, 50, Duration.ofSeconds(30), Duration.ofSeconds(30)), null);
+        MaintenanceClientConfiguration configuration = new MaintenanceClientConfiguration();
+        Resilience4JCircuitBreakerFactory factory = new Resilience4JCircuitBreakerFactory(CircuitBreakerRegistry.ofDefaults(),
+                TimeLimiterRegistry.ofDefaults(), null);
+        configuration.maintenanceCircuitBreakerCustomizer(properties).customize(factory);
+        RestClient restClient = configuration.maintenanceRestClient(RestClient.builder(), properties,
+                new KeycloakHttpProperties(timeout, timeout, timeout, timeout),
+                beans.getBeanProvider(ClientRegistrationRepository.class), beans.getBeanProvider(OAuth2AuthorizedClientService.class));
+        return new RestClientMaintenanceClient(restClient, factory.create(MaintenanceClientConfiguration.CIRCUIT_BREAKER));
+    }
+
+    private static void respond(com.sun.net.httpserver.HttpExchange exchange, int status, String json) throws java.io.IOException {
+        byte[] body = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, body.length);
+        try (exchange) {
+            exchange.getResponseBody().write(body);
+        }
     }
 
     /** Como la del servicio: {@code @EnableWebSecurity} y su propia cadena, que es lo que trae el gestor por defecto. */

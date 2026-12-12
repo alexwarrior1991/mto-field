@@ -819,8 +819,7 @@ class DeviceStreamTest {
             SyncJob taken = job("dev-1", 1);
             SyncJob next = job("dev-1", 2);
             org.mockito.Mockito.when(events.claimFirstAttempt(taken.eventId())).thenReturn(false);
-            DeviceWorkQueues queues = new DeviceWorkQueues(synchronizer, events, 8, Duration.ofMinutes(1), Duration.ofMinutes(1), CLOCK,
-                    new FieldMetrics(new SimpleMeterRegistry()));
+            DeviceWorkQueues queues = new DeviceWorkQueues(synchronizer, events, 8, Duration.ofMinutes(1), new FieldMetrics(new SimpleMeterRegistry()));
 
             queues.submit("dev-1", taken);
             queues.submit("dev-1", next);
@@ -839,8 +838,7 @@ class DeviceStreamTest {
                 processed.add(((SyncJob) invocation.getArgument(0)).context().sequence());
                 return null;
             }).when(synchronizer).process(any());
-            DeviceWorkQueues queues = new DeviceWorkQueues(synchronizer, events, 2, Duration.ofMinutes(1), Duration.ofMinutes(1), CLOCK,
-                    new FieldMetrics(new SimpleMeterRegistry()));
+            DeviceWorkQueues queues = new DeviceWorkQueues(synchronizer, events, 2, Duration.ofMinutes(1), new FieldMetrics(new SimpleMeterRegistry()));
 
             assertThat(queues.submit("dev-1", job("dev-1", 1))).isTrue();
             await().atMost(2, TimeUnit.SECONDS).until(() -> queues.pending("dev-1") == 0);
@@ -862,21 +860,19 @@ class DeviceStreamTest {
             SyncJob failing = job("dev-1", 1);
             SyncJob next = job("dev-1", 2);
             doThrow(new IllegalStateException("maintenance down")).when(synchronizer).process(failing);
-            DeviceWorkQueues queues = new DeviceWorkQueues(synchronizer, events, 8, Duration.ofMinutes(1), Duration.ofMinutes(1), CLOCK,
-                    new FieldMetrics(new SimpleMeterRegistry()));
+            DeviceWorkQueues queues = new DeviceWorkQueues(synchronizer, events, 8, Duration.ofMinutes(1), new FieldMetrics(new SimpleMeterRegistry()));
 
             queues.submit("dev-1", failing);
             queues.submit("dev-1", next);
 
             await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> verify(synchronizer).process(next));
-            verify(events).markFailed(failing.eventId(), "java.lang.IllegalStateException: maintenance down", NOW.plus(Duration.ofMinutes(1)));
+            verify(events).markUnanswered(failing.eventId(), "java.lang.IllegalStateException: maintenance down");
             queues.shutdown();
         }
 
         @Test
         void anIdleWorkerRetiresAndTheNextJobStartsANewOne() throws Exception {
-            DeviceWorkQueues queues = new DeviceWorkQueues(synchronizer, events, 8, Duration.ofMillis(50), Duration.ofMinutes(1), CLOCK,
-                    new FieldMetrics(new SimpleMeterRegistry()));
+            DeviceWorkQueues queues = new DeviceWorkQueues(synchronizer, events, 8, Duration.ofMillis(50), new FieldMetrics(new SimpleMeterRegistry()));
 
             queues.submit("dev-1", job("dev-1", 1));
             await().atMost(5, TimeUnit.SECONDS).until(() -> queues.activeWorkers() == 0);

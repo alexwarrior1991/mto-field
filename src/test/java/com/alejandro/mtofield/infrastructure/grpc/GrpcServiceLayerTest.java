@@ -33,6 +33,7 @@ import com.alejandro.mtofield.grpc.v1.TeamMessage;
 import com.alejandro.mtofield.grpc.v1.SyncResult;
 import com.alejandro.mtofield.grpc.v1.WatchPossessionBoardRequest;
 import com.alejandro.mtofield.infrastructure.grpc.advice.FieldGrpcExceptionAdvice;
+import com.alejandro.mtofield.infrastructure.grpc.advice.FieldGrpcExceptionAdvice;
 import com.alejandro.mtofield.infrastructure.grpc.stream.CatchUpProbe;
 import com.alejandro.mtofield.infrastructure.grpc.stream.DeviceStream;
 import com.alejandro.mtofield.infrastructure.grpc.stream.SyncSessions;
@@ -1345,7 +1346,13 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
         private FieldEventSyncRetryService retryService;
 
         @Autowired
+        private com.alejandro.mtofield.application.service.PossessionService possessionService;
+
+        @Autowired
         private FieldEventService events;
+
+        @Autowired
+        private org.springframework.transaction.PlatformTransactionManager transactionManager;
 
         private final UUID orderId = UUID.randomUUID();
         private final UUID taskId = UUID.randomUUID();
@@ -1370,6 +1377,12 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
 
         private FieldEventRecord stored(String deviceId, long sequence) {
             return eventRepository.findByDeviceIdAndSequence(deviceId, sequence).orElseThrow();
+        }
+
+        /** Vence ya el siguiente intento de un evento, sin contarle uno: el reloj de la espera, adelantado. */
+        private void dueNow(UUID eventId) {
+            new org.springframework.transaction.support.TransactionTemplate(transactionManager)
+                    .executeWithoutResult(status -> eventRepository.deferRetry(eventId, "due now", Instant.now().minusSeconds(1)));
         }
 
         @Test
@@ -1460,7 +1473,7 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
             });
 
             // Vence el siguiente intento y mantenimiento ha vuelto.
-            events.markFailed(stored(deviceId, sequence).getId(), "due now", Instant.now().minusSeconds(1));
+            dueNow(stored(deviceId, sequence).getId());
             retryService.retryDue();
 
             FieldCommand result = device.nextEventResult();
@@ -1468,6 +1481,172 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
             assertThat(result.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.APPLIED);
             assertThat(stored(deviceId, sequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.SYNCED);
             verify(maintenance, times(2)).startTask(orderId, taskId, shift, TECHNICIAN);
+            supervisor().closePossession(close(possession, true, "limpieza"));
+        }
+
+        /**
+         * Un evento que mantenimiento no contesta retiene a su dispositivo, no a los demas: en la misma pasada
+         * el evento de otro equipo, que llego despues, se sincroniza. Antes la pasada se paraba en el primero
+         * sin respuesta y nadie mas sincronizaba. El que sigue sin respuesta espera cada vez mas.
+         */
+        @Test
+        void anEventMaintenanceDoesNotAnswerHoldsItsOwnDeviceAndAnotherTeamIsSyncedInTheSamePass() {
+            UUID stuckShift = UUID.randomUUID();
+            UUID otherShift = UUID.randomUUID();
+            Possession possession = open(stuckShift, otherShift);
+            UUID stuckOrder = UUID.randomUUID();
+            UUID stuckTask = UUID.randomUUID();
+            String stuckDevice = "dev-stuck-" + UUID.randomUUID();
+            String otherDevice = "dev-free-" + UUID.randomUUID();
+            when(maintenance.startTask(stuckOrder, stuckTask, stuckShift, TECHNICIAN))
+                    .thenThrow(new MaintenanceUnavailableException("mto-maintenance answered 500 to 'start task'"));
+            when(maintenance.startTask(orderId, taskId, otherShift, TECHNICIAN))
+                    .thenThrow(new MaintenanceUnavailableException("mto-maintenance is unavailable for 'start task'"))
+                    .thenReturn(task(taskId, "IN_PROGRESS"));
+            DeviceClient stuck = DeviceClient.join(channel, TestTokens.technician(TECHNICIAN), stuckDevice, stuckShift, 0);
+            stuck.awaitWelcome();
+            long stuckSequence = stuck.taskStarted(stuckOrder.toString(), stuckTask.toString());
+            assertThat(stuck.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+            DeviceClient other = DeviceClient.join(channel, TestTokens.technician(TECHNICIAN), otherDevice, otherShift, 0);
+            other.awaitWelcome();
+            long otherSequence = other.taskStarted(orderId.toString(), taskId.toString());
+            assertThat(other.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(stored(stuckDevice, stuckSequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
+                assertThat(stored(otherDevice, otherSequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
+            });
+            // Vencen los dos; el que no va a tener respuesta llego antes y va delante en la pasada.
+            dueNow(stored(stuckDevice, stuckSequence).getId());
+            dueNow(stored(otherDevice, otherSequence).getId());
+
+            assertThat(retryService.retryDue()).isGreaterThanOrEqualTo(1);
+
+            FieldCommand result = other.nextEventResult();
+            assertThat(result.getEventResult().getSequence()).isEqualTo(otherSequence);
+            assertThat(result.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.APPLIED);
+            assertThat(stored(otherDevice, otherSequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.SYNCED);
+            FieldEventRecord unanswered = stored(stuckDevice, stuckSequence);
+            assertThat(unanswered.getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
+            assertThat(unanswered.getSyncAttempts()).isEqualTo(2);
+            assertThat(unanswered.getNextAttemptAt()).as("tras el segundo intento, dos minutos y no uno")
+                    .isAfter(Instant.now().plus(Duration.ofSeconds(90)));
+            assertThat(stuck.pending()).as("un reintento sin respuesta no vuelve a avisar").isZero();
+            // La base de los tests es compartida: no se deja un evento sin respuesta para la pasada de otro.
+            events.markRejected(unanswered.getId(), "test cleanup");
+            supervisor().closePossession(close(possession, true, "limpieza"));
+        }
+
+        /**
+         * La pasada se deja a los dos eventos seguidos sin respuesta, y atiende primero a los dispositivos cuyo
+         * evento mas antiguo lleva menos intentos. Tres equipos con un evento que mantenimiento nunca contesta,
+         * veteranos de la espera, y otro equipo con un evento nuevo que llego despues: se sincroniza en esa
+         * pasada. Por orden de llegada a secas, los dos primeros veteranos gastaban la pasada, en esta y en
+         * todas las siguientes, y el evento sano no se alcanzaba nunca.
+         */
+        @Test
+        void eventsMaintenanceNeverAnswersDoNotStarveAFreshEventOfAnotherDeviceThatArrivedLater() {
+            UUID[] poisonShifts = {UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID()};
+            UUID freshShift = UUID.randomUUID();
+            Possession possession = open(poisonShifts[0], poisonShifts[1], poisonShifts[2], freshShift);
+            List<UUID> poisonIds = new ArrayList<>();
+            for (UUID poisonShift : poisonShifts) {
+                UUID poisonOrder = UUID.randomUUID();
+                UUID poisonTask = UUID.randomUUID();
+                String poisonDevice = "dev-veteran-" + UUID.randomUUID();
+                when(maintenance.startTask(poisonOrder, poisonTask, poisonShift, TECHNICIAN))
+                        .thenThrow(new MaintenanceUnavailableException("mto-maintenance answered 500 to 'start task'"));
+                DeviceClient veteran = DeviceClient.join(channel, TestTokens.technician(TECHNICIAN), poisonDevice, poisonShift, 0);
+                veteran.awaitWelcome();
+                long sequence = veteran.taskStarted(poisonOrder.toString(), poisonTask.toString());
+                assertThat(veteran.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+                await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                        assertThat(stored(poisonDevice, sequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED));
+                UUID poisonId = stored(poisonDevice, sequence).getId();
+                // Veterano: ya lleva varios intentos sin respuesta.
+                events.markUnanswered(poisonId, "no answer");
+                events.markUnanswered(poisonId, "no answer");
+                poisonIds.add(poisonId);
+            }
+            // El evento sano llega el ultimo y sin un solo intento: su primer paso encontro el circuito abierto.
+            String freshDevice = "dev-fresh-" + UUID.randomUUID();
+            when(maintenance.startTask(orderId, taskId, freshShift, TECHNICIAN))
+                    .thenThrow(MaintenanceUnavailableException.circuitOpen("the circuit is open", null))
+                    .thenReturn(task(taskId, "IN_PROGRESS"));
+            DeviceClient fresh = DeviceClient.join(channel, TestTokens.technician(TECHNICIAN), freshDevice, freshShift, 0);
+            fresh.awaitWelcome();
+            long freshSequence = fresh.taskStarted(orderId.toString(), taskId.toString());
+            assertThat(fresh.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertThat(stored(freshDevice, freshSequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED));
+            assertThat(stored(freshDevice, freshSequence).getSyncAttempts()).isZero();
+            poisonIds.forEach(this::dueNow);
+            dueNow(stored(freshDevice, freshSequence).getId());
+
+            retryService.retryDue();
+
+            assertThat(stored(freshDevice, freshSequence).getSyncStatus()).as("lo nuevo va delante de los veteranos")
+                    .isEqualTo(FieldEventSyncStatus.SYNCED);
+            FieldCommand result = fresh.nextEventResult();
+            assertThat(result.getEventResult().getSequence()).isEqualTo(freshSequence);
+            assertThat(result.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.APPLIED);
+            poisonIds.forEach(id -> events.markRejected(id, "test cleanup"));
+            supervisor().closePossession(close(possession, true, "limpieza"));
+        }
+
+        /**
+         * El evento que mantenimiento no contesta en ninguno de sus intentos se abandona: deja de reintentarse,
+         * el dispositivo recibe un REJECTED definitivo con su motivo (tambien si lo reenvia), y el siguiente
+         * evento de ese dispositivo, que esperaba detras, pasa.
+         */
+        @Test
+        void anEventThatExhaustsItsAttemptsIsAbandonedTheDeviceHearsItIsFinalAndItsNextEventGoesThrough() {
+            UUID shift = UUID.randomUUID();
+            Possession possession = open(shift);
+            UUID poisonOrder = UUID.randomUUID();
+            UUID poisonTask = UUID.randomUUID();
+            String deviceId = "dev-abandon-" + UUID.randomUUID();
+            when(maintenance.startTask(poisonOrder, poisonTask, shift, TECHNICIAN))
+                    .thenThrow(new MaintenanceUnavailableException("mto-maintenance answered 500 to 'start task'"));
+            when(maintenance.startTask(orderId, taskId, shift, TECHNICIAN))
+                    .thenThrow(new MaintenanceUnavailableException("mto-maintenance is unavailable for 'start task'"))
+                    .thenReturn(task(taskId, "IN_PROGRESS"));
+            DeviceClient device = DeviceClient.join(channel, TestTokens.technician(TECHNICIAN), deviceId, shift, 0);
+            device.awaitWelcome();
+            long poison = device.taskStarted(poisonOrder.toString(), poisonTask.toString());
+            assertThat(device.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+            long next = device.taskStarted(orderId.toString(), taskId.toString());
+            assertThat(device.nextEventResult().getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.PENDING_SYNC);
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+                assertThat(stored(deviceId, poison).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
+                assertThat(stored(deviceId, next).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED);
+            });
+            UUID poisonId = stored(deviceId, poison).getId();
+            // Los intentos que le quedan menos uno, sin esperar sus horas; el ultimo lo gasta la pasada.
+            while (stored(deviceId, poison).getSyncAttempts() < 29) {
+                assertThat(events.markUnanswered(poisonId, "no answer")).isFalse();
+            }
+            dueNow(poisonId);
+            dueNow(stored(deviceId, next).getId());
+
+            assertThat(retryService.retryDue()).isGreaterThanOrEqualTo(1);
+
+            FieldCommand abandoned = device.nextEventResult();
+            assertThat(abandoned.getEventResult().getSequence()).isEqualTo(poison);
+            assertThat(abandoned.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.REJECTED);
+            assertThat(abandoned.getEventResult().getReason()).isEqualTo(FieldEventSynchronizer.SYNC_ABANDONED);
+            FieldCommand applied = device.nextEventResult();
+            assertThat(applied.getEventResult().getSequence()).as("lo que esperaba detras pasa en la misma pasada").isEqualTo(next);
+            assertThat(applied.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.APPLIED);
+            FieldEventRecord terminal = stored(deviceId, poison);
+            assertThat(terminal.getSyncStatus()).isEqualTo(FieldEventSyncStatus.ABANDONED);
+            assertThat(terminal.getSyncAttempts()).isEqualTo(30);
+            assertThat(terminal.getNextAttemptAt()).isNull();
+            assertThat(events.claimForRetry(poisonId)).as("no se reintenta mas").isFalse();
+
+            device.taskStarted(poison, poisonOrder.toString(), poisonTask.toString());
+            FieldCommand resent = device.nextEventResult();
+            assertThat(resent.getEventResult().getOutcome()).isEqualTo(EventResult.Outcome.REJECTED);
+            assertThat(resent.getEventResult().getReason()).isEqualTo(FieldEventSynchronizer.SYNC_ABANDONED);
             supervisor().closePossession(close(possession, true, "limpieza"));
         }
 
@@ -1497,7 +1676,7 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
             await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
                     assertThat(stored(deviceId, sequence).getSyncStatus()).isEqualTo(FieldEventSyncStatus.FAILED));
             UUID eventId = stored(deviceId, sequence).getId();
-            events.markFailed(eventId, "due now", Instant.now().minusSeconds(1));
+            dueNow(eventId);
 
             int[] resolved = new int[1];
             Thread first = Thread.ofVirtual().start(() -> resolved[0] = retryService.retryDue());
@@ -1529,6 +1708,55 @@ class GrpcServiceLayerTest extends PostgreSQLTestContainer {
             StatusRuntimeException down = errorOf(() -> open(unreachable));
             assertThat(down.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
             assertThat(GrpcErrors.reasonOf(down)).isEqualTo(MaintenanceUnavailableException.REASON);
+        }
+
+        /**
+         * Ninguna llamada a mto-maintenance sale con una transaccion abierta: una conexion del pool cogida
+         * mientras mantenimiento tarda es una conexion que no tienen los streams. Ni al abrir una posesion ni
+         * al releer la dotacion de un turno; y lo que se escribe despues queda igual.
+         */
+        @Test
+        void maintenanceIsAskedWithoutADatabaseTransactionOpenWhenOpeningAndWhenRereadingACrew() {
+            UUID shift = UUID.randomUUID();
+            List<Boolean> inTransaction = new java.util.concurrent.CopyOnWriteArrayList<>();
+            List<String> crew = new java.util.concurrent.CopyOnWriteArrayList<>(List.of("equipo.jefe"));
+            when(maintenance.findShift(shift)).thenAnswer(invocation -> {
+                inTransaction.add(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                return Optional.of(new ShiftSnapshot(shift, "SH-TX", LocalDate.now(ZoneOffset.UTC), "IN_PROGRESS", "EQ-TX", "Equipo",
+                        Instant.now().minusSeconds(3600), Instant.now().plusSeconds(8 * 3600), List.of(1L), 6L, List.copyOf(crew), List.of()));
+            });
+
+            Possession possession = open(shift);
+            assertThat(inTransaction).as("al abrir").containsExactly(false);
+            assertThat(possessionService.membershipOfOpenPossession(shift).orElseThrow().crewUsernames()).containsExactly("equipo.jefe");
+
+            crew.add("suplente");
+            assertThat(possessionService.refreshCrew(shift).orElseThrow().crewUsernames()).containsExactly("equipo.jefe", "suplente");
+            assertThat(inTransaction).as("al releer la dotacion").containsExactly(false, false);
+            assertThat(possessionService.membershipOfOpenPossession(shift).orElseThrow().crewUsernames()).as("la dotacion releida quedo escrita")
+                    .containsExactly("equipo.jefe", "suplente");
+
+            supervisor().closePossession(close(possession, true, "limpieza"));
+            assertThat(possessionService.refreshCrew(shift)).as("cerrada la posesion no hay turno al que unirse").isEmpty();
+        }
+
+        /**
+         * Sin conexion con la base (el pool agotado pasado su connection-timeout, o la base caida) una unaria
+         * es UNAVAILABLE, que el cliente reintenta, y no el UNKNOWN de un fallo sin traducir. El doble de
+         * mantenimiento es solo por donde entra aqui la excepcion que lanzaria el gestor de transacciones.
+         */
+        @Test
+        void aCallThatGetsNoDatabaseConnectionIsUnavailableAndNotUnknown() {
+            UUID shift = UUID.randomUUID();
+            when(maintenance.findShift(shift)).thenThrow(new org.springframework.transaction.CannotCreateTransactionException(
+                    "Could not open JPA EntityManager for transaction",
+                    new java.sql.SQLTransientConnectionException("HikariPool-1 - Connection is not available, request timed out after 10000ms")));
+
+            StatusRuntimeException noConnection = errorOf(() -> open(shift));
+
+            assertThat(noConnection.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+            assertThat(GrpcErrors.reasonOf(noConnection)).isEqualTo(FieldGrpcExceptionAdvice.REASON_DATABASE_UNAVAILABLE);
+            assertThat(noConnection.getStatus().getDescription()).as("el detalle del pool no viaja").doesNotContain("Hikari");
         }
     }
 

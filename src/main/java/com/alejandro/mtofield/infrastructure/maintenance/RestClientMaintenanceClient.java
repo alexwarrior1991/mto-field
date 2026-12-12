@@ -6,6 +6,7 @@ import com.alejandro.mtofield.application.exception.MaintenanceUnavailableExcept
 import com.alejandro.mtofield.application.service.MaintenanceClient;
 import com.alejandro.mtofield.domain.model.ShiftSnapshot;
 import com.alejandro.mtofield.domain.model.TaskSnapshot;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.cloud.client.circuitbreaker.CircuitBreaker;
@@ -196,6 +197,11 @@ public class RestClientMaintenanceClient implements MaintenanceClient {
             LOGGER.warn("mto-maintenance failed '{}': status={}, body={}", operation, status, body);
             return new MaintenanceUnavailableException("mto-maintenance answered " + (resolved == null ? response.getStatusCode() : resolved)
                     + " to '" + operation + "'" + (body == null || body.isBlank() ? "" : ": " + body), response);
+        }
+        if (throwable instanceof CallNotPermittedException) {
+            LOGGER.warn("mto-maintenance call '{}' not made: the circuit is open", operation);
+            return MaintenanceUnavailableException.circuitOpen("mto-maintenance is unavailable for '" + operation + "': " + throwable.getMessage(),
+                    throwable);
         }
         LOGGER.warn("mto-maintenance call '{}' failed: {}", operation, throwable.toString());
         return new MaintenanceUnavailableException("mto-maintenance is unavailable for '" + operation + "': " + throwable.getMessage(), throwable);
