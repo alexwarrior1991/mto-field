@@ -56,6 +56,11 @@ spring:
     username: ${SPRING_RABBITMQ_USERNAME:guest}
     password: ${SPRING_RABBITMQ_PASSWORD:guest}
     virtual-host: ${SPRING_RABBITMQ_VIRTUAL_HOST:/}
+    # Plazo para abrir la conexion TCP con el broker. Sin el, el cliente de RabbitMQ espera 60 s a un
+    # host que no enruta, y eso lo esperaria quien publica o el contenedor de listeners en cada
+    # reintento. El saludo AMQP de un broker que acepta y no contesta ya tiene su plazo (10 s, del
+    # cliente). Un broker caido de verdad rechaza la conexion al momento: esto no lo cambia.
+    connection-timeout: ${SPRING_RABBITMQ_CONNECTION_TIMEOUT:5s}
     # Confirms y returns los exige el relay del outbox (fase 5): no marca PUBLISHED lo que el broker
     # no ha aceptado. El bus de replicas (fase 4) usa la misma plantilla y sigue sin esperar nada:
     # lo suyo es efimero y el tic de puesta al dia relee la base.
