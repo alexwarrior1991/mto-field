@@ -34,6 +34,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.task.TaskSchedulingAutoConfiguration;
@@ -366,4 +367,17 @@ class MtoFieldApplicationTests extends PostgreSQLTestContainer {
         private BusinessServices() {
         }
     }
+
+    /**
+     * The deadline of {@code spring.rabbitmq.connection-timeout} reaches the factory the broker is
+     * connected with: without it the RabbitMQ client waits 60 s for a host that does not route. No
+     * broker is needed: the factory does not connect until somebody uses it.
+     */
+    @Test
+    void aConnectionToTheBrokerIsNotWaitedForWithoutADeadline() {
+        CachingConnectionFactory factory = context.getBean(CachingConnectionFactory.class);
+
+        assertThat(factory.getRabbitConnectionFactory().getConnectionTimeout()).isEqualTo(5000);
+    }
+
 }

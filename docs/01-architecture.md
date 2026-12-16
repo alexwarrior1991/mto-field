@@ -109,8 +109,8 @@ is not one of these: it stays one platform thread of its own.
 
 ## Deadlines of what this service waits for
 
-Nothing that waits for Keycloak, for `mto-maintenance` or for a database connection waits without a
-limit:
+Nothing that waits for Keycloak, for `mto-maintenance`, for a database connection or for the broker
+waits without a limit:
 
 | Wait | Limit | Property (variable) |
 |---|---|---|
@@ -118,6 +118,7 @@ limit:
 | The token of `mto-field-svc` (`client_credentials`) | connect 2 s, the whole answer 5 s (Spring Security's default client has **no** timeout) | `app.keycloak.http.token-connect-timeout`, `token-read-timeout` (`KEYCLOAK_TOKEN_*`) |
 | Each call to `mto-maintenance` | connect 2 s, read 10 s, and 10 s for the whole call in the circuit `maintenance` | `spring.http.clients.*` (`APP_MAINTENANCE_CONNECT_TIMEOUT`, `APP_MAINTENANCE_READ_TIMEOUT`), `app.maintenance.circuit-breaker.timeout` |
 | A connection of the pool | 10 s (Hikari's default is 30 s) | `spring.datasource.hikari.connection-timeout` (`DATABASE_POOL_CONNECTION_TIMEOUT`) |
+| Opening the connection to RabbitMQ | 5 s (the RabbitMQ client's default is 60 s; its AMQP handshake with a broker that accepts and does not answer is cut at 10 s by the client itself) | `spring.rabbitmq.connection-timeout` (`SPRING_RABBITMQ_CONNECTION_TIMEOUT`) |
 
 `KeycloakHttpClients` builds the first two as Spring Security builds its defaults (the same message
 converters and OAuth2 error handler for the token, the same `RestTemplate` for the JWK Set) with the
