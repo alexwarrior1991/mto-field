@@ -5,7 +5,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.1.1</version>
+        <version>4.2.1</version>
         <relativePath/> <!-- lookup parent from repository -->
     </parent>
     <groupId>com.alejandro</groupId>
@@ -16,7 +16,7 @@
 
     <properties>
         <java.version>25</java.version>
-        <spring-cloud.version>2025.1.3</spring-cloud.version>
+        <spring-cloud.version>2026.0.1</spring-cloud.version>
         <exec-maven-plugin.version>3.5.1</exec-maven-plugin.version>
     </properties>
 
@@ -57,7 +57,7 @@
              lo que no esta en la base (streams abiertos, latidos, hasta donde se ha escrito). -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-amqp</artifactId>
+            <artifactId>spring-boot-starter-rabbitmq</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -184,7 +184,7 @@
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-amqp-test</artifactId>
+            <artifactId>spring-boot-starter-rabbitmq-test</artifactId>
             <scope>test</scope>
         </dependency>
         <!-- RabbitReplicaBusIT: el broker real entre dos buses. -->
