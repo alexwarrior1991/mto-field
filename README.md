@@ -1,6 +1,6 @@
 # MTO Field
 
-Spring Boot 4.1 / Java 25 **gRPC** service: the live console of a night track possession of the
+Spring Boot 4.2 / Java 25 **gRPC** service: the live console of a night track possession of the
 MTO domain. `mto-maintenance` keeps the record of a shift (its tasks, defects and materials);
 `mto-field` keeps the channel open between the devices of the teams on the track and the person in
 charge of the possession while it lasts: who is connected and at which kp, which tasks start and

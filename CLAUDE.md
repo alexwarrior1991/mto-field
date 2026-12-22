@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-MTO Field: a Spring Boot 4.1 / Java 25 **gRPC** service, the live console of a night track
+MTO Field: a Spring Boot 4.2 / Java 25 **gRPC** service, the live console of a night track
 possession (the blocking of a track for maintenance work). `mto-maintenance` keeps the record of a
 shift (tasks, defects, materials); `mto-field` keeps the live channel between the devices of the
 teams on the track and the supervisor of the possession: who is connected and at which kp, which

@@ -2,7 +2,7 @@
 
 ## Stack
 
-Java 25, Spring Boot 4.1, Spring gRPC (grpc-java on Netty; in-process transport for the tests),
+Java 25, Spring Boot 4.2, Spring gRPC (grpc-java on Netty; in-process transport for the tests),
 protobuf (`protobuf-maven-plugin` from Boot's plugin management, `src/main/proto`), Spring Data JPA,
 Flyway, PostgreSQL, Lombok, Spring Security (OAuth2 resource server on both the gRPC server and the
 HTTP chain, OAuth2 client for the outgoing service account), Spring `RestClient` + Spring Cloud

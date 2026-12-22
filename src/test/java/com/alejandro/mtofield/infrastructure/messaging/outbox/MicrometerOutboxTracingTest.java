@@ -30,7 +30,13 @@ class MicrometerOutboxTracingTest {
     void setUp() {
         // Sin exportador: aqui no se comprueba que los spans salgan a ningun sitio,
         // sino que el contexto sobrevive al salto del outbox.
-        SdkTracerProvider tracerProvider = SdkTracerProvider.builder().build();
+        SdkTracerProvider tracerProvider = io.opentelemetry.sdk.trace.SdkTracerProvider.builder()
+                // Con un procesador, aunque no exporte nada: desde el SDK 1.68 (Boot 4.2) un proveedor sin
+                // ninguno da un trazador que no crea spans, y aqui hace falta el contexto de verdad. En la
+                // aplicacion Boot registra siempre su BatchSpanProcessor.
+                .addSpanProcessor(io.opentelemetry.sdk.trace.export.SimpleSpanProcessor.create(
+                        io.opentelemetry.sdk.trace.export.SpanExporter.composite()))
+                .build();
 
         OtelCurrentTraceContext currentTraceContext = new OtelCurrentTraceContext();
 
