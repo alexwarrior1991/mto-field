@@ -49,9 +49,12 @@ call without the header is `UNAUTHENTICATED`; with the technician's token on a s
 `PERMISSION_DENIED`.
 
 ```bash
-grpcurl -plaintext localhost:9094 mto.field.v1.FieldService/OpenPossession -d '{}'
+grpcurl -plaintext -d '{}' localhost:9094 mto.field.v1.FieldService/OpenPossession
 # ERROR: Code: Unauthenticated
 ```
+
+Every option, `-d` included, goes **before** the address: after it, `grpcurl` answers
+`Too many arguments.`
 
 Field names in `-d` can be the proto names (`shift_ids`) or their JSON names (`shiftIds`);
 timestamps are RFC 3339 strings; a `oneof` is just the chosen field.
@@ -66,10 +69,10 @@ first four hex digits of the id. Without `ends_at` the possession takes the earl
 the shifts.
 
 ```bash
-grpcurl -plaintext -H "Authorization: Bearer $SUPERVISOR" localhost:9094 \
-  mto.field.v1.FieldService/OpenPossession \
+grpcurl -plaintext -H "Authorization: Bearer $SUPERVISOR" \
   -d '{"shift_ids": ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
-       "ends_at": "2026-10-10T05:00:00Z"}'
+       "ends_at": "2026-10-10T05:00:00Z"}' \
+  localhost:9094 mto.field.v1.FieldService/OpenPossession
 # {"id": "…", "code": "PO-000001", "shiftIds": [...], "endsAt": "…", "status": "OPEN"}
 POSSESSION=<the id>
 ```
@@ -104,10 +107,10 @@ same `device_id` ends the first with `ABORTED` (`superseded`).
 ## Issue a command (supervisor)
 
 ```bash
-grpcurl -plaintext -H "Authorization: Bearer $SUPERVISOR" localhost:9094 \
-  mto.field.v1.FieldService/IssueCommand \
+grpcurl -plaintext -H "Authorization: Bearer $SUPERVISOR" \
   -d '{"possession_id": "'"$POSSESSION"'", "idempotency_key": "evac-1",
-       "evacuate_now": {"reason": "train approaching", "clear_by": "2026-10-09T23:10:00Z"}}'
+       "evacuate_now": {"reason": "train approaching", "clear_by": "2026-10-09T23:10:00Z"}}' \
+  localhost:9094 mto.field.v1.FieldService/IssueCommand
 # {"commandId": "…", "sequence": "1"}
 ```
 
@@ -132,8 +135,9 @@ with `sequence 0`). The stream stays open: inside it, errors travel in-band.
 ## Watch the board (supervisor)
 
 ```bash
-grpcurl -plaintext -H "Authorization: Bearer $SUPERVISOR" localhost:9094 \
-  mto.field.v1.FieldService/WatchPossessionBoard -d '{"possession_id": "'"$POSSESSION"'"}'
+grpcurl -plaintext -H "Authorization: Bearer $SUPERVISOR" \
+  -d '{"possession_id": "'"$POSSESSION"'"}' \
+  localhost:9094 mto.field.v1.FieldService/WatchPossessionBoard
 ```
 
 One `PossessionBoard` per change (conflated: only the latest version is ever sent), and one every
@@ -196,8 +200,9 @@ on the next resumption. A sequence not above the previous one closes the stream 
 ## Close the possession (supervisor)
 
 ```bash
-grpcurl -plaintext -H "Authorization: Bearer $SUPERVISOR" localhost:9094 \
-  mto.field.v1.FieldService/ClosePossession -d '{"possession_id": "'"$POSSESSION"'"}'
+grpcurl -plaintext -H "Authorization: Bearer $SUPERVISOR" \
+  -d '{"possession_id": "'"$POSSESSION"'"}' \
+  localhost:9094 mto.field.v1.FieldService/ClosePossession
 ```
 
 With a team not yet clear of track, `FAILED_PRECONDITION` with the `pending_teams` in the
