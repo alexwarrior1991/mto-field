@@ -249,8 +249,9 @@ of the client `mto-frontend` of the local realm:
 TOKEN=$(curl -s -X POST http://auth.mto.local:8082/realms/mto/protocol/openid-connect/token \
   -d grant_type=password -d client_id=mto-frontend \
   -d username=campo.responsable -d password=local | jq -r .access_token)
-grpcurl -plaintext -H "Authorization: Bearer $TOKEN" localhost:9094 \
-  mto.field.v1.FieldService/OpenPossession -d '{"shift_ids": ["11111111-1111-4111-8111-111111111111"]}'
+grpcurl -plaintext -H "Authorization: Bearer $TOKEN" \
+  -d '{"shift_ids": ["11111111-1111-4111-8111-111111111111"]}' \
+  localhost:9094 mto.field.v1.FieldService/OpenPossession
 ```
 
 Against a server with the `grpc-tls` profile, `-plaintext` goes and the client trusts the server's CA
