@@ -111,7 +111,7 @@ class ReplicaClusterTest {
         properties.put("app.field.replicas.id", id);
         properties.put("app.field.replicas.catch-up", CATCH_UP.toMillis() + "ms");
         properties.put("app.field.replicas.remote-ttl", "6s");
-        properties.put("management.tracing.enabled", "false");
+        properties.put("management.tracing.export.enabled", "false");
         // Como argumentos y no como properties(): estas son valores por defecto, por debajo del YAML
         // del perfil dev, y aqui tienen que ganar (la base del test, los puertos, la replica).
         String[] arguments = properties.entrySet().stream().map(entry -> "--" + entry.getKey() + "=" + entry.getValue()).toArray(String[]::new);

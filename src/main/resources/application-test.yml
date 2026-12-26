@@ -47,6 +47,10 @@ management:
   endpoint:
     health:
       show-details: ${MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS:always}
+  tracing:
+    export:
+      # Los tests no exportan trazas a ningun colector.
+      enabled: false
 
 logging:
   level:
