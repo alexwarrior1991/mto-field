@@ -143,7 +143,8 @@ management:
       enabled: true
   tracing:
     export:
-      # Solo la exportacion: sin ella sigue habiendo traceId en el log y traceparent entre servicios.
+      # Apagada, no se exporta ni se propaga: cada servicio sigue con su traceId en el log, pero no viaja
+      # traceparent entre ellos (los propagadores de Boot dependen de esta misma propiedad).
       enabled: ${MTO_TRACING_ENABLED:true}
     sampling:
       probability: ${MTO_TRACING_SAMPLING_PROBABILITY:0.1}
